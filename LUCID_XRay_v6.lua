@@ -1,5 +1,5 @@
--- LUCID X-Ray v6 | client Luau | OpenCraft
--- Base: LUCID_XRay_v5.lua SHA-256 57b1f6cf5a29b36ef782ad75a437880784378a09702cf01d2ee7bc6e5d4c1b02
+-- LUCID X-Ray v7 | client Luau | OpenCraft
+-- Base: LUCID_XRay_v6.lua SHA-256 0af3174f713b530855c8a17d10a00df6482c0ea18ad3a8af4de76d675440f6c5
 -- Dump_82093421323837 (2).zip, SHA-256 301fabd09602d3ed9b3ee54fe01071ef478397139d8c716b3f0085d01f207df8
 -- Constants.GAME_VERSION identifies the game version, not Roblox PlaceVersion.
 -- Mining uses controls.InputState. Optional sale uses the normal SMP command handler.
@@ -441,15 +441,9 @@ local pointer={focused=true,step=screenName.."_Mouse_"..tostring(os.clock())}
 -- Path cells are stored in reverse order. Project to full viewport pixels after the camera update.
 do
     local layer,used,frames=nil,0,{}
-    local green,red,amber,cyan,blue,ink=Color3.fromHex("64FFA7"),Color3.fromHex("FF5266"),
-        Color3.fromHex("FFB747"),Color3.fromHex("42EAFF"),Color3.fromHex("399FFF"),Color3.fromHex("071624")
+    local green,amber,blue,ink=Color3.fromHex("64FFA7"),Color3.fromHex("FFB747"),Color3.fromHex("399FFF"),Color3.fromHex("071624")
     local camera,w,h
     local lastView={}
-    local edges={{1,2},{2,4},{4,3},{3,1},{5,6},{6,8},{8,7},{7,5},{1,5},{2,6},{3,7},{4,8}}
-    local corners,points,projected={},{},{}
-    for i=0,7 do
-        corners[i+1]=Vector3.new(i%2-.5,floor(i/2)%2-.5,floor(i/4)-.5)*(.96*B)
-    end
     local function bar(x,y,len,thick,angle,color,z)
         used+=1
         local f=frames[used]
@@ -495,32 +489,18 @@ do
         end
         line(p.X,p.Y,q.X,q.Y,color,width,border)
     end
-    local function box(c,color,width)
-        local pos=center(c)
-        for i,v in ipairs(corners) do
-            local world=pos+v
-            points[i],projected[i]=world,camera:WorldToViewportPoint(world)
-        end
-        for _,e in ipairs(edges) do
-            local a,b=e[1],e[2]
-            segment(points[a],points[b],projected[a],projected[b],color,width,false)
-        end
-    end
-    local function marker(p,color,guide)
-        local pos=center(p)
+    -- Draw a line to the destination; never draw a marker or a block outline.
+    local function guide(pos,color)
         local q=camera:WorldToViewportPoint(pos)
         local x,y=q.X,q.Y
-        local outside=q.Z<.05 or x<18 or x>w-18 or y<18 or y>h-18
-        if outside then
+        if q.Z<.05 or x<8 or x>w-8 or y<8 or y>h-8 then
             local v=camera.CFrame:PointToObjectSpace(pos)
             local dx,dy=v.X,-v.Y
             if math.abs(dx)+math.abs(dy)<.001 then dy=1 end
-            local scale=min((w*.5-20)/max(.0001,math.abs(dx)),(h*.5-20)/max(.0001,math.abs(dy)))
+            local scale=min((w*.5-8)/max(.0001,math.abs(dx)),(h*.5-8)/max(.0001,math.abs(dy)))
             x,y=w*.5+dx*scale,h*.5+dy*scale
         end
-        if guide then line(w*.5,h*.84,x,y,color,4,true) end
-        bar(x,y,15,15,45,ink,4)
-        bar(x,y,10,10,45,color,5)
+        line(w*.5,h*.84,x,y,color,4,true)
     end
     function mine.hidePath(destroy)
         if lastView.camera then table.clear(lastView) end
@@ -534,7 +514,7 @@ do
     function mine.updatePath()
         camera=workspace.CurrentCamera
         local seal=mine.seal and mine.seal.p
-        local t=mine.target
+        local t=(mine.collect and mine.collect.destination) or mine.target
         if not mine.on or not screen.Enabled or not camera or (not seal and not t) then mine.hidePath() return end
         w,h=camera.ViewportSize.X,camera.ViewportSize.Y
         if w<64 or h<64 then mine.hidePath() return end
@@ -556,38 +536,36 @@ do
         local before=used
         used=0
         if seal then
-            box(seal,blue,3)
-            marker(seal,blue,true)
+            guide(center(seal),blue)
         else
             local path=mine.path
-            local active=mine.action and not mine.action.walk and mine.action.p
-            local last,projection
-            local budget=perf.slow and 4 or 8
-            for i=n,1,-1 do
-                local p=path[i]
-                local pos=center(p)
-                local q=camera:WorldToViewportPoint(pos)
-                if last then segment(last,pos,projection,q,green,5,true) end
-                last,projection=pos,q
-                if budget>0 then
-                    for _,cut in ipairs(p.cuts) do
-                        if budget==0 then break end
-                        if not same(cut,active) and not same(cut,t)
-                            and not (mine.cleared and mine.cleared[key3(cut.x,cut.y,cut.z)]) then
-                            box(cut,red,2)
-                            budget-=1
-                        end
+            local action=mine.action
+            local nextCell=path and path[n]
+            local nextCut=action and not action.walk and action.p
+            if not action and nextCell then
+                for _,cut in ipairs(nextCell.cuts) do
+                    if not (mine.cleared and mine.cleared[key3(cut.x,cut.y,cut.z)]) then
+                        nextCut=cut
+                        break
                     end
                 end
             end
+            -- Only the next action gets a guide from the bottom of the screen.
+            local nextPoint=nextCut or (action and action.p) or nextCell or t
+            local isMining=nextCut or (n==0 and not mine.collect and not mine.plan)
+            local directionColor=isMining and amber or green
+            guide(center(nextPoint),directionColor)
+            local last,projection
+            for i=n,1,-1 do
+                local pos=center(path[i])
+                local q=camera:WorldToViewportPoint(pos)
+                if last then segment(last,pos,projection,q,green,5,true) end
+                last,projection=pos,q
+            end
             if last then
                 local pos=center(t)
-                segment(last,pos,projection,camera:WorldToViewportPoint(pos),cyan,4,true)
-                marker(path[n],green,true)
+                segment(last,pos,projection,camera:WorldToViewportPoint(pos),green,4,true)
             end
-            if active and not same(active,t) then box(active,amber,3) end
-            box(t,cyan,3)
-            marker(t,mine.plan and amber or cyan,n==0)
         end
         for i=used+1,before do frames[i].Visible=false end
     end
@@ -721,6 +699,7 @@ local function cancelRoute(reason)
     brake()
     mine.action,mine.plan,mine.path,mine.target,mine.origin=nil,nil,nil,nil,nil
     mine.cleared,mine.noShortcut,mine.blocked=nil,nil,nil
+    mine.collect=nil
     mine.hidePath()
     mine.status=reason or "Ожидание"
 end
@@ -932,7 +911,7 @@ local head=frame(panel,"Header",0,0,W-56,49)
 head.Active=true
 local title=label(head,"X-Ray",16,0,85,49,21,ink)
 title.Font=Enum.Font.GothamBold
-label(head,"OPENCRAFT  /  6",97,2,130,47,11,muted)
+label(head,"OPENCRAFT  /  7",97,2,130,47,11,muted)
 local power=frame(panel,"Power",12,49,326,47,card,11)
 label(power,"Подсветка руд",13,0,188,47,15,ink)
 local bindCaption=label(power,"X",172,0,94,47,12,muted,true)
@@ -1105,8 +1084,9 @@ function mine.paint()
     mineButton.TextColor3=mine.on and hex("FF9AAF") or accent
     mineText.Text=mine.status
     stopBadge.Visible=mine.on
-    sale.line.Visible=mine.on and (sale.on or sale.failed==true)
-    sale.line.Text=sale.note
+    local pickupNote=mine.lastPickup and os.clock()<mine.lastPickup.untilTime and mine.lastPickup.text
+    sale.line.Visible=mine.on and (sale.on or sale.failed==true or pickupNote~=nil and pickupNote~=false)
+    sale.line.Text=(sale.on or sale.failed) and sale.note or (pickupNote or "")
     if mine.on then stopBadge.Text="Стоп  •  "..mine.status end
 end
 mine.paint()
@@ -1133,11 +1113,11 @@ sale.button=button(minePage,"AutoSell","",0,279,326,34,card,function()
     sale.failed=nil
     sale.on=not sale.on
     sale.nextCheck=0
-    sale.note=sale.on and "Жду алмазы" or ""
+    sale.note=sale.on and "Жду добычу" or ""
     sale.paint()
 end,12)
 function sale.paint()
-    sale.button.Text="Автоселл • 8 алмазов • только добыча   "..(sale.on and "ВКЛ" or "ВЫКЛ")
+    sale.button.Text="Автоселл • от 8 шт. • только добыча   "..(sale.on and "ВКЛ" or "ВЫКЛ")
     sale.button.TextColor3=sale.on and accent or muted
     sale.button.BackgroundColor3=sale.on and soft or card
 end
@@ -1773,7 +1753,10 @@ local function performDig(a,root,hum,now,dt,tool)
             and same(where(root),p) and physicalFloor(root,p) then
             table.remove(mine.path)
             mine.origin,mine.action=p,nil
-            if same(p,mine.target) then cancelRoute("Добыто") end
+            if same(p,mine.target) then
+                if a.pickup then mine.beginPickup(a,now) else cancelRoute("Добыто") end
+                return
+            end
             return true
         end
         return
@@ -1804,15 +1787,22 @@ local function performDig(a,root,hum,now,dt,tool)
             mine.status="Спуск • жду опору"
             return
         end
+        if current==Build.air and a.pickup and a.held and same(p,mine.target) and not mine.collect then
+            mine.beginPickup(a,now)
+            return
+        end
+        if a.focus and not a.pickup and current==Build.air then
+            mine.lastPickup={text="Нет данных подбора",untilTime=now+2.5}
+        end
         return current==Build.air
     end
     if now-a.since>12 then
-        warn("[LUCID v6] За 12 с блок не изменился: "..key3(p.x,p.y,p.z).." id="..tostring(a.id))
+        warn("[LUCID v7] За 12 с блок не изменился: "..key3(p.x,p.y,p.z).." id="..tostring(a.id))
         avoidTarget(now,"Нет прогресса")
         return
     end
     local below=p.x==a.from.x and p.z==a.from.z and p.y<a.from.y
-    if not physicalFloor(root,a.from) or not same(where(root),a.from) or not canDig(readLive,p) or not liveTarget(mine.target)
+    if not physicalFloor(root,a.from) or not same(where(root),a.from) or not canDig(readLive,p) or not mine.validDestination(a)
         or (below and not a.drop) or (a.drop and (not below or not transition(readLive,a.from,p,mine.target))) then
         avoidTarget(now,"Опасный блок")
         return
@@ -1850,7 +1840,7 @@ local function performDig(a,root,hum,now,dt,tool)
         return
     end
     if not safeInput() or hum.Health<=0 or not canDig(readLive,p) or not aimHit(origin,dir,p,a.id)
-        or voxel(p.x,p.y,p.z)~=a.id or not liveTarget(mine.target) then
+        or voxel(p.x,p.y,p.z)~=a.id or not mine.validDestination(a) then
         releaseDig()
         return
     end
@@ -1860,7 +1850,10 @@ local function performDig(a,root,hum,now,dt,tool)
     if not mine.down then
         if input.PrimaryDown then stopMine("Ручной ввод") return end
         sale.observe(now,true)
-        sale.arm(a,tool)
+        local track=not a.collect and same(a.p,mine.target)
+        a.focus=track==true
+        sale.arm(a,tool,track)
+        if track and not a.pickup then mine.capturePickup(a) end
         if a.drop then a.startY=root.Position.Y end
         a.held=true
         mine.input=input
@@ -1886,14 +1879,14 @@ local function performWalk(a,root,hum,now)
             mine.blocked={p=p,from=a.from,untilTime=now+2}
             brake()
             mine.action,mine.path=nil,nil
-            planRoute(a.from)
+            if a.collect then mine.collect.replan=true else planRoute(a.from) end
         else avoidTarget(now,"Проход закрыт") end
         return
     end
     local base=readLive(a.from.x,a.from.y-1,a.from.z)
     if not base or not base.floor or not standable(readLive,p)
-        or not api.HasCollision(target) or not liveTarget(mine.target)
-        or not canDig(readLive,mine.target) then
+        or not api.HasCollision(target) or not mine.validDestination(a)
+        or (not a.collect and not canDig(readLive,mine.target)) then
         avoidTarget(now,"Нет опоры")
         return
     end
@@ -1910,7 +1903,7 @@ local function performWalk(a,root,hum,now)
         and ahead.x-p.x==p.x-a.from.x and ahead.z-p.z==p.z-a.from.z and #ahead.cuts==0
     -- A planned five-block ray may still be a few pixels short when braking.
     local arrived=distance<(straight and .26 or .14)
-    if arrived and not ahead and not goal(p,mine.target) and p.y==a.from.y
+    if arrived and not a.collect and not ahead and not goal(p,mine.target) and p.y==a.from.y
         and not mine.inReach(client.state.AimRay(),p,mine.target) then
         local forward=Vector3.new(p.x-a.from.x,0,p.z-a.from.z)
         local remaining=(dir.X*forward.X+dir.Z*forward.Z)/B
@@ -2003,13 +1996,13 @@ function sale.begin()
         local stack=inv.slots[i]
         if stack then originals[i]={id=stack.id,count=stack.count} end
     end
-    sale.book={state=st,base=before,last=before,originals=originals,credit={},pending={},nextRead=0}
+    sale.book={state=st,base=before,last=before,originals=originals,credit={},focusCredit={},pending={},nextRead=0}
 end
 
 -- BlockLoot.Roll determines possible item ids for the actual tool. Never credit
 -- a predicted quantity until the corresponding stack grows in the inventory.
-function sale.arm(a,tool)
-    if not sale.on or not sale.book or a.expected or not client.tools.Level then return end
+function sale.arm(a,tool,track)
+    if (not track and (not sale.on or not sale.book)) or a.expected or not client.tools.Level then return end
     a.expected={}
     local id,state=api.GetBlock(a.p.x,a.p.y,a.p.z)
     if id~=a.id or type(state)~="number" then return end
@@ -2043,7 +2036,8 @@ function sale.broken(a,now)
     for item,n in pairs(a.expected) do
         local entry=book.pending[item]
         local count=(entry and entry.untilTime>=now and entry.count or 0)+n
-        book.pending[item]={untilTime=now+5,count=count}
+        local focus=(entry and entry.untilTime>=now and entry.focus or 0) or 0
+        book.pending[item]={untilTime=now+12,count=count,focus=focus+(a.focus and n or 0)}
     end
     book.nextRead=0
 end
@@ -2062,12 +2056,16 @@ function sale.observe(now,force)
         if gained>0 and entry and entry.untilTime>=now and entry.count>0 then
             local amount=min(gained,entry.count)
             b.credit[id]=(b.credit[id] or 0)+amount
+            local focus=min(entry.focus or 0,max(0,amount-(entry.count-(entry.focus or 0))))
+            b.focusCredit[id]=(b.focusCredit[id] or 0)+focus
+            entry.focus=(entry.focus or 0)-focus
             entry.count-=amount
         end
     end
     for id,amount in pairs(b.credit) do
         local lost=max(0,(b.last[id] or 0)-(total[id] or 0))
         b.credit[id]=max(0,min(amount-lost,(total[id] or 0)-(b.base[id] or 0)))
+        b.focusCredit[id]=max(0,min((b.focusCredit[id] or 0)-lost,b.credit[id]))
     end
     b.last=total
 end
@@ -2110,7 +2108,7 @@ function sale.plan(slots,back)
             local n=min(stack.count-locked,remaining)
             if n>0 and n<stack.count and not empty then needsSpace=true end
             if n>0 and (n==stack.count or empty) then
-                local rank=(n==stack.count and 4 or 0)+(id==Build.sale.item and 2 or 0)+(i<=Build.sale.hotbar and 1 or 0)
+                local rank=(n==stack.count and 4 or 0)+((b.focusCredit[id] or 0)>0 and 2 or 0)+(i<=Build.sale.hotbar and 1 or 0)
                 if not choice or rank>priority then
                     choice={id=id,count=n,source=i,full=stack.count,split=n<stack.count and empty or nil}
                     priority=rank
@@ -2170,6 +2168,11 @@ function sale.disable(reason)
     warn("[LUCID] Автоселл: "..reason)
     return true
 end
+function sale.progress()
+    local n=0
+    if sale.book then for _,amount in pairs(sale.book.focusCredit) do n+=amount end end
+    return n
+end
 function sale.step(now)
     local j=sale.job
     if not j and (not sale.on or now<sale.nextCheck) then return false end
@@ -2183,9 +2186,9 @@ function sale.step(now)
         sale.observe(now,true)
         local b=sale.book
         if not b or b.state~=st then sale.note="Жду инвентарь" return false end
-        local diamonds=b.credit[c.item] or 0
-        sale.note="Добыто "..diamonds.."/"..c.threshold
-        if not sale.batch and diamonds<c.threshold then return false end
+        local collected=sale.progress()
+        sale.note="Добыто "..collected.."/"..c.threshold
+        if not sale.batch and collected<c.threshold then return false end
         local held,back=st.GetHeldStack(),inv.heldSlot
         if not held or type(back)~="number" or back%1~=0 or back<1 or back>c.hotbar
             or not inv.slots[back] or held.id~=inv.slots[back].id then return false end
@@ -2261,6 +2264,7 @@ function sale.step(now)
         if inv.heldSlot~=j.back or not held or held.id~=j.tool then return sale.disable("Верни кирку") end
         local b=sale.book
         b.credit[j.id]=max(0,(b.credit[j.id] or 0)-j.count)
+        b.focusCredit[j.id]=max(0,min((b.focusCredit[j.id] or 0)-j.count,b.credit[j.id]))
         b.last[j.id]=max(0,(b.last[j.id] or 0)-j.count)
         sale.job=nil
         sale.note="Списано "..j.count
@@ -2476,6 +2480,263 @@ do
 end
 
 
+-- Only items consistent with the just-mined target are considered. No pickup
+-- commands: the game handles normal collection when the player approaches.
+do
+    local function inventory()
+        if not sale.validInventory() then return nil end
+        local st=client.state
+        if st.Inventory.cursor or st.InvPending()~=0 then return nil end
+        return sale.total(st.Inventory.slots)
+    end
+    local function candidates(job)
+        local found={}
+        local folder=workspace:FindFirstChild("OpenCraftDrops")
+        if not folder then return found end
+        local source=center(job.source)
+        -- The dump's replicated drops have ItemId, Count and Dimension.
+        -- Old drops and distant loot are excluded.
+        for _,part in ipairs(folder:GetChildren()) do
+            if part:IsA("BasePart") and part.Parent==folder
+                and part:GetAttribute("Dimension")==api.Dimension then
+                local id,n=part:GetAttribute("ItemId"),part:GetAttribute("Count")
+                local pos=part.Position
+                if job.expected[id] and type(n)=="number" and n%1==0 and n>0 and n<=Build.sale.stack
+                    and (pos-source).Magnitude<=3*B then
+                    found[part]={id=id,n=n,pos=pos}
+                end
+            end
+        end
+        return found
+    end
+    local function itemCell(pos)
+        return cell(floor(pos.X/B),floor(pos.Y/B),floor(pos.Z/B))
+    end
+    local function gain(job,total)
+        local n=0
+        for id,cap in pairs(job.expected) do n+=min(cap,max(0,(total[id] or 0)-(job.before[id] or 0))) end
+        return n
+    end
+    function mine.capturePickup(a)
+        local before=inventory()
+        if not before or not a.expected or not next(a.expected) then return end
+        local j={source=cell(a.p.x,a.p.y,a.p.z),expected=a.expected,before=before,state=client.state,world=api}
+        j.previous=candidates(j)
+        a.pickup=j
+    end
+    function mine.beginPickup(a,now)
+        local j=a.pickup
+        cancelRoute("Проверяю подбор")
+        j.started,j.expires,j.nextPoll,j.lastSeen=now,now+9,0,now
+        j.destination=j.source
+        mine.collect=j
+    end
+
+    -- Bounded cost search. Walking has lower cost than cutting a new tunnel.
+    -- Stop at a supported cell adjacent to the item; never dig an unsupported floor.
+    function mine.pickupRoute(read,start,pos,blocked,pause,closeApproach)
+        local target=itemCell(pos)
+        local memo={}
+        local function cached(x,y,z)
+            local k=key3(x,y,z)
+            if memo[k]==nil then memo[k]=read(x,y,z) or false end
+            return memo[k] or nil
+        end
+        if not standable(cached,start) or hazard(cached(target.x,target.y,target.z)) then return nil end
+        local function near(p)
+            local at=center(p)
+            local reach=closeApproach and .60 or .92
+            return math.abs(at.X-pos.X)<=B*reach and math.abs(at.Z-pos.Z)<=B*reach
+                and pos.Y>=p.y*B-.2*B and pos.Y<=(p.y+2)*B
+        end
+        local nodes={{p=start,g=0,cuts=0,steps=0}}
+        local best={[key3(start.x,start.y,start.z)]=0}
+        for expansion=1,180 do
+            if pause then pause(expansion) end
+            if #nodes==0 then return nil end
+            local ix=1
+            for i=2,#nodes do if nodes[i].g<nodes[ix].g then ix=i end end
+            local node=nodes[ix]
+            nodes[ix]=nodes[#nodes]
+            nodes[#nodes]=nil
+            local p=node.p
+            if near(p) then
+                local path={}
+                while node.prev do
+                    path[#path+1]=node.p
+                    node=node.prev
+                end
+                return path
+            end
+            if node.steps<8 then
+                for _,d in ipairs(dirs) do
+                    for _,dy in ipairs({0,-1,1}) do
+                        local b=cell(p.x+d[1],p.y+dy,p.z+d[2])
+                        if not (blocked and same(p,start) and b.x==blocked.x and b.z==blocked.z)
+                            and math.abs(b.x-start.x)<=6 and math.abs(b.z-start.z)<=6 and math.abs(b.y-start.y)<=3 then
+                            local cuts={}
+                            local cost=transition(cached,p,b,target,cuts)
+                            if cost and node.cuts+#cuts<=4 then
+                                -- Prefer any short safe walk around over unnecessary mining.
+                                local g=node.g+cost+#cuts*4
+                                local k=key3(b.x,b.y,b.z)
+                                if not best[k] or g<best[k] then
+                                    best[k]=g
+                                    b.cuts=cuts
+                                    nodes[#nodes+1]={p=b,g=g,cuts=node.cuts+#cuts,steps=node.steps+1,prev=node}
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    local function finish(job,count)
+        local reason=count>0 and ("Подобрано +"..count) or "Подбор не подтверждён"
+        cancelRoute(reason)
+        mine.lastPickup={text=reason,untilTime=os.clock()+2.5}
+        mine.nextPlan,mine.nextAim=os.clock(),os.clock()
+    end
+    function mine.validDestination(a)
+        if not a.collect then return liveTarget(mine.target) end
+        local j=mine.collect
+        if not j or j.state~=client.state or j.world~=api or not j.drop then return false end
+        local folder=workspace:FindFirstChild("OpenCraftDrops")
+        if not folder or j.drop.Parent~=folder then return false end
+        local id=j.drop:GetAttribute("ItemId")
+        local count=j.drop:GetAttribute("Count")
+        local old=j.previous[j.drop]
+        return j.expected[id] and type(count)=="number" and count>0
+            and j.drop:GetAttribute("Dimension")==api.Dimension
+            and (not old or old.id~=id or count>old.n)
+            and same(itemCell(j.drop.Position),j.destination)
+    end
+    function mine.collectStep(root,hum,now,dt,tool)
+        local j=mine.collect
+        if not j or j.state~=client.state or j.world~=api then cancelRoute("Данные подбора изменились") return end
+        local total=inventory()
+        if now>=j.expires then finish(j,total and gain(j,total) or j.gained or 0) return end
+        if not total then
+            releaseDig() brake()
+            mine.status="Жду инвентарь"
+            return
+        end
+        if now>=j.nextPoll then
+            j.nextPoll=now+.10
+            j.gained=gain(j,total)
+            sale.observe(now,true)
+            if sale.on and sale.book and not sale.batch then
+                sale.note="Добыто "..sale.progress().."/"..Build.sale.threshold
+            end
+            local drops=candidates(j)
+            local chosen,dist
+            for part,v in pairs(drops) do
+                local old=j.previous[part]
+                if not old or old.id~=v.id or v.n>old.n then
+                    local d=(v.pos-root.Position).Magnitude
+                    if not dist or d<dist then chosen,dist=part,d end
+                end
+            end
+            if not chosen then
+                if j.drop then
+                    releaseDig() brake()
+                    j.drop=nil
+                    j.search=nil
+                    j.lastSeen=now
+                    mine.action,mine.path=nil,nil
+                end
+                if now-j.lastSeen>=(j.gained>0 and .25 or 1.5) then finish(j,j.gained) return end
+                mine.status="Проверяю подбор"
+                return
+            end
+            if chosen~=j.drop or not same(itemCell(chosen.Position),j.destination) then
+                releaseDig() brake()
+                j.drop=chosen
+                j.destination=itemCell(chosen.Position)
+                mine.target=j.destination
+                mine.action,mine.path,mine.blocked=nil,nil,nil
+                j.search=nil
+                j.replan=true
+                j.attempt,j.closeApproach=nil,nil
+            end
+            j.lastSeen=now
+        end
+        if not j.drop then return end
+        if not mine.validDestination({collect=true}) then
+            releaseDig() brake()
+            mine.action,mine.path=nil,nil
+            j.nextPoll=0
+            return
+        end
+        if mine.action then
+            if mine.action.walk then performWalk(mine.action,root,hum,now)
+            else performDig(mine.action,root,hum,now,dt,tool) end
+            return
+        end
+        if hum.FloorMaterial==Enum.Material.Air or math.abs(root.AssemblyLinearVelocity.Y)>B*2 then
+            releaseDig() brake()
+            return
+        end
+        local start=where(root)
+        if not start or not physicalFloor(root,start) then finish(j,j.gained or 0) return end
+        if j.replan or not mine.path or not same(start,mine.origin) then
+            if not j.search or not same(start,j.searchStart) then
+                if j.lastPlan and now-j.lastPlan<.18 then return end
+                j.lastPlan,j.searchStart=now,start
+                local pos=j.drop.Position
+                local blocked=mine.blocked and mine.blocked.p
+                local closeApproach=j.closeApproach
+                j.search=coroutine.create(function()
+                    local since=os.clock()
+                    return mine.pickupRoute(readLive,start,pos,blocked,function(n)
+                        if n%12==0 or os.clock()-since>.0018 then
+                            coroutine.yield()
+                            since=os.clock()
+                        end
+                    end,closeApproach)
+                end)
+            end
+            mine.status="Ищу путь к добыче"
+            local ok,path=coroutine.resume(j.search)
+            if not ok then error(path) end
+            if coroutine.status(j.search)~="dead" then return end
+            j.search=nil
+            if not path then finish(j,j.gained or 0) return end
+            mine.path,mine.origin,j.replan=path,start,false
+        end
+        local nextCell=mine.path[#mine.path]
+        if not nextCell then
+            -- Within pickup range. Wait briefly for the game's own confirmation.
+            brake()
+            mine.status="Жду подбор"
+            j.attempt=j.attempt or now
+            if now-j.attempt>1.3 then
+                if j.closeApproach then finish(j,j.gained or 0)
+                else
+                    j.closeApproach,j.replan,j.attempt=true,true,nil
+                    mine.path=nil
+                end
+            end
+            return
+        end
+        local cost,work=transition(readLive,start,nextCell,j.destination)
+        if not cost then
+            j.replan=true
+            mine.path=nil
+            return
+        end
+        mine.status="Путь к добыче"
+        if work then
+            mine.action={p=work,id=voxel(work.x,work.y,work.z),from=start,since=now,collect=true}
+            performDig(mine.action,root,hum,now,dt,tool)
+        else
+            mine.action={p=nextCell,from=start,walk=true,since=now,collect=true}
+            performWalk(mine.action,root,hum,now)
+        end
+    end
+end
+
 local function stepMine(dt)
     local now=os.clock()
     if not supported() then
@@ -2494,7 +2755,7 @@ local function stepMine(dt)
         mine.waitApi=true
         if now-mine.started>2 and mine.reported~=why then
             mine.reported=why
-            warn("[LUCID v6] "..why.." | "..mode.." | "..tostring(issue or "OpenCraft")..
+            warn("[LUCID v7] "..why.." | "..mode.." | "..tostring(issue or "OpenCraft")..
                 " | registry="..tostring(client.verified==true)..
                 " | aim="..tostring(client.state and client.state.AimRay~=nil)..
                 " | input="..tostring(client.input~=nil))
@@ -2532,6 +2793,10 @@ local function stepMine(dt)
     if not mine.action then sale.observe(now,false) end
     local tool=client.tools.MiningTool(client.state.GetHeldStack())
     if not tool or tool.toolType~="pickaxe" then cancelRoute("Возьми кирку") return end
+    if mine.collect then
+        mine.collectStep(root,hum,now,dt,tool)
+        return
+    end
     if sale.on and not mine.action and not mine.walk and hum.FloorMaterial~=Enum.Material.Air then
         if sale.batch and now<sale.nextCheck then return end
         if sale.step(now) then return end
@@ -2611,6 +2876,7 @@ local function stepMine(dt)
 end
 local function startMine()
     mine.char=nil
+    mine.lastPickup=nil
     mine.owner,mine.params=nil,nil
     mine.reported=nil
     mine.started=os.clock()
