@@ -1,5 +1,5 @@
--- LUCID X-Ray v7 | client Luau | OpenCraft
--- Base: LUCID_XRay_v6.lua SHA-256 0af3174f713b530855c8a17d10a00df6482c0ea18ad3a8af4de76d675440f6c5
+-- LUCID X-Ray v8 | client Luau | OpenCraft
+-- Base: LUCID_XRay_v7.lua SHA-256 63b3c56605ba34bec0882021c71970de5303741cfb6db7f274a2df25984db50a
 -- Dump_82093421323837 (2).zip, SHA-256 301fabd09602d3ed9b3ee54fe01071ef478397139d8c716b3f0085d01f207df8
 -- Constants.GAME_VERSION identifies the game version, not Roblox PlaceVersion.
 -- Mining uses controls.InputState. Optional sale uses the normal SMP command handler.
@@ -437,6 +437,7 @@ local client={rebuild=true,dirty=true,nextSweep=0,hits={}}
 local perf={on=true,slow=false,saved={},dt=1/60}
 local sale={on=false,nextCheck=0,note=""}
 local mine={on=false,status="Выключен",avoid={},nextPlan=0}
+local ui={page=1,goal=512,zoom=1,follow=false}
 local pointer={focused=true,step=screenName.."_Mouse_"..tostring(os.clock())}
 -- Path cells are stored in reverse order. Project to full viewport pixels after the camera update.
 do
@@ -704,6 +705,7 @@ local function cancelRoute(reason)
     mine.status=reason or "Ожидание"
 end
 local function stopMine(reason)
+    if mine.on and ui.session then ui.session.ended=os.clock() end
     if sale.cancel then sale.cancel() end
     sale.book=nil
     mine.on=false
@@ -847,403 +849,784 @@ local function scanParts()
     if partCursor>#snapshot then snapshot=nil end
 end
 
--- Interface
-local hex = Color3.fromHex
-local panelColor,card,soft,accent,ink,muted = hex("12151F"),hex("1D2231"),hex("2A3043"),
-    hex("A99AFF"), hex("F2F4FF"),hex("A8B1CA")
-local function rect(class,parent,name,x,y,w,h,bg,round)
-    local obj = make(class,parent,{Name=name,Position=UDim2.fromOffset(x,y),Size=UDim2.fromOffset(w,h),
-        BorderSizePixel=0,BackgroundColor3=bg or panelColor,BackgroundTransparency=bg and 0 or 1})
-    if round then make("UICorner",obj,{CornerRadius=UDim.new(0,round)}) end
-    return obj
+-- Session telemetry is independent of inventory credits and /sell.
+function ui.begin(now)
+    ui.session={started=now,blocks=0,items=0,diamonds=0,ores=0,trail={},revision=0}
+    ui.zoom,ui.follow,ui.nextMap=1,false,0
 end
-local function frame(parent,name,x,y,w,h,bg,round)
-    return rect("Frame",parent,name,x,y,w,h,bg,round)
+function ui.broken(a)
+    local s=ui.session
+    if not s or not a.held or a.counted then return end
+    a.counted=true
+    s.blocks+=1
+    if a.focus and not a.pickup then s.untracked=true end
+    if ids and ids[a.id] then s.ores+=1 end
 end
-local function caption(obj,str,size,col,center)
-    obj.Text,obj.TextColor3,obj.TextSize = str,col or ink,size
-    obj.Font=Enum.Font.GothamMedium
-    obj.TextXAlignment=center and Enum.TextXAlignment.Center or Enum.TextXAlignment.Left
-    return obj
+function ui.picked(job,n)
+    local s=ui.session
+    if not s or not n or n<=(job.recorded or 0) then return end
+    if job.expected and job.expected[Build.sale.item] and next(job.expected)==Build.sale.item
+        and not next(job.expected,Build.sale.item) then s.diamonds+=n-(job.recorded or 0) end
+    s.items+=n-(job.recorded or 0)
+    job.recorded=n
 end
-local function label(parent,str,x,y,w,h,size,col,center)
-    return caption(rect("TextLabel",parent,"Label",x,y,w,h),str,size,col,center)
-end
-local function button(parent,name,str,x,y,w,h,bg,fn,size)
-    local obj=caption(rect("TextButton",parent,name,x,y,w,h,bg,9),str,size or 13,ink,true)
-    obj.Active=true
-    listen(obj.Activated,fn)
-    return obj
-end
-local function animate(obj,props)
-    Tween:Create(obj,TweenInfo.new(0.15,Enum.EasingStyle.Quad,Enum.EasingDirection.Out),props):Play()
-end
-local function outline(obj)
-    make("UIStroke",obj,{Color=hex("373D53"),Thickness=1,Transparency=0.25})
-end
-local function toggle(parent,x,y)
-    local track=frame(parent,"Switch",x,y,38,21,soft,12)
-    local knob=frame(track,"Knob",3,3,15,15,ink,9)
-    return function(on)
-        animate(track,{BackgroundColor3=on and accent or soft})
-        animate(knob,{Position=UDim2.fromOffset(on and 20 or 3,3),BackgroundColor3=on and panelColor or ink})
+function ui.sample(s,p)
+    local trail=s.trail
+    local n=#trail
+    local a,b=trail[n-1],trail[n]
+    if same(p,b) then return end
+    if a and (p.x-b.x)*(b.z-a.z)==(p.z-b.z)*(b.x-a.x)
+        and (p.y-b.y)*(b.x-a.x)==(p.x-b.x)*(b.y-a.y)
+        and (p.z-b.z)*(b.y-a.y)==(p.y-b.y)*(b.z-a.z)
+        and (p.x-b.x)*(b.x-a.x)+(p.z-b.z)*(b.z-a.z)+(p.y-b.y)*(b.y-a.y)>0 then
+        trail[n]=p
+    else
+        if n>=512 then
+            local shorter={trail[1]}
+            for i=3,n-1,2 do shorter[#shorter+1]=trail[i] end
+            shorter[#shorter+1]=b
+            s.trail=shorter
+            trail=shorter
+            s.simplified=true
+        end
+        trail[#trail+1]=p
     end
+    s.revision+=1
 end
-
-local W,H = 350,530
-local currentHeight=H
-local root=frame(screen,"Bounds",0,0,1,1)
-root.Size=UDim2.fromScale(1,1)
-local badge=frame(root,"Watermark",16,14,177,40,panelColor,13)
-outline(badge)
-badge.ZIndex=4
-local badgeScale=make("UIScale",badge,{Scale=1})
-local logo=label(badge,"LUCID",15,0,66,40,17,ink)
-logo.Font=Enum.Font.GothamBold
-make("UIGradient",logo,{Color=ColorSequence.new(hex("8FE4FF"),hex("BD95FF"))})
-local badgeTag=label(badge,"X-RAY",78,0,50,40,11,muted)
-local badgeSwitch=toggle(badge,128,10)
-local panel=frame(root,"Panel",16,62,W,H,panelColor,17)
-outline(panel)
-panel.Active=true
-local scale=make("UIScale",panel,{Scale=1})
-local head=frame(panel,"Header",0,0,W-56,49)
-head.Active=true
-local title=label(head,"X-Ray",16,0,85,49,21,ink)
-title.Font=Enum.Font.GothamBold
-label(head,"OPENCRAFT  /  7",97,2,130,47,11,muted)
-local power=frame(panel,"Power",12,49,326,47,card,11)
-label(power,"Подсветка руд",13,0,188,47,15,ink)
-local bindCaption=label(power,"X",172,0,94,47,12,muted,true)
-local powerSwitch=toggle(power,275,13)
-local scroll=rect("ScrollingFrame",panel,"Pages",12,149,332,344)
-scroll.CanvasSize=UDim2.fromOffset(0,344)
-scroll.ScrollBarThickness=3
-scroll.ScrollBarImageColor3=accent
-scroll.ScrollingDirection=Enum.ScrollingDirection.Y
-scroll.ClipsDescendants=true
-local orePage=frame(scroll,"Ores",0,0,326,341)
-local settings=frame(scroll,"Settings",0,0,326,341)
-local footer=label(panel,"Выключено",14,493,322,29,12,muted,true)
-local minePage=frame(scroll,"Mine",0,0,326,341)
-local tabOre,tabSettings,tabMine
-local capture, bindingButtons = nil,{}
-local picked = nil
-local popup=frame(scroll,"Palette",0,0,326,344,panelColor,12)
-popup.Active=true
-popup.ZIndex=5
-popup.Visible=false
-local popupTitle=label(popup,"",12,10,250,34,16,ink)
-local function cancelBind()
-    capture=nil
-    for key,b in pairs(bindingButtons) do b.Text=binds[key].Name end
-    bindCaption.Text=binds.power.Name
-end
--- CharacterController.frameUpdate (p244) applies LockCenter every frame on PC.
--- OpenCraftCharacter is scheduled at Camera + 1 in the second dump.
-local function showMouse()
-    if not alive or not screen.Parent or not panel.Visible or not screen.Enabled
-        or not pointer.focused or GuiService.MenuIsOpen then return end
-    if Input.MouseBehavior~=Enum.MouseBehavior.Default then Input.MouseBehavior=Enum.MouseBehavior.Default end
-    if not Input.MouseIconEnabled then Input.MouseIconEnabled=true end
-end
-local function syncMouse()
-    if not (alive and screen.Parent and screen.Enabled and panel.Visible and Input.MouseEnabled and pointer.focused)
-        or GuiService.MenuIsOpen then
-        releaseMouse()
-        return
-    end
-    if pointer.bound then return end
-    pointer.before={behavior=Input.MouseBehavior,icon=Input.MouseIconEnabled}
-    pointer.modal.Modal=true
-    Run:BindToRenderStep(pointer.step,Enum.RenderPriority.Last.Value+1,showMouse)
-    pointer.bound=true
-    showMouse()
-end
-local function setOpen(value)
-    cancelBind()
-    popup.Visible=false
-    if value and mine.on then stopMine("Меню открыто") end
-    panel.Visible=value
-    syncMouse()
-end
-local function setTab(page)
-    scroll.CanvasPosition=Vector2.new()
-    cancelBind()
-    popup.Visible=false
-    for i,p in ipairs({orePage,minePage,settings}) do
-        p.Visible=page==i
-        local b=({tabOre,tabMine,tabSettings})[i]
-        b.BackgroundColor3=p.Visible and soft or panelColor
-        b.TextColor3=p.Visible and accent or muted
-    end
-end
-tabOre=button(panel,"OreTab","Руды",12,104,104,36,soft,function() setTab(1) end,14)
-tabMine=button(panel,"MineTab","Автомайн",121,104,106,36,soft,function() setTab(2) end,13)
-tabSettings=button(panel,"SettingsTab","Настройки",232,104,106,36,soft,function() setTab(3) end,13)
-pointer.modal=button(panel,"Minimize","–",292,6,46,36,card,function() setOpen(false) end,21)
 local forceRefresh=true
-local function toggleEnabled()
-    enabled=not enabled
-    badgeSwitch(enabled)
-    powerSwitch(enabled)
-    badgeTag.TextColor3=enabled and accent or muted
-    forceRefresh=true
-    if not enabled then stopMine() reset() end
-    footer.Text=enabled and "Поиск руды…" or "Выключено"
+local panel,footer,setOpen,syncMouse,toggleEnabled
+local hex=Color3.fromHex
+local mint,white,muted,glass,shade,gold=hex("61F0CE"),hex("F5FAFC"),hex("B6CCD1"),hex("14252D"),hex("324851"),hex("FFC95B")
+local function rect(class,parent,name,x,y,w,h,bg,r)
+    local f=make(class,parent,{Name=name,Position=UDim2.fromOffset(x,y),Size=UDim2.fromOffset(w,h),
+        BackgroundColor3=bg or glass,BackgroundTransparency=bg and 0 or 1,BorderSizePixel=0})
+    if r then make("UICorner",f,{CornerRadius=UDim.new(0,r)}) end
+    return f
 end
-badgeSwitch(false)
-powerSwitch(false)
-button(power,"Toggle","",0,0,326,47,nil,toggleEnabled)
-button(badge,"QuickToggle","",120,0,57,40,nil,toggleEnabled)
-local swatches={}
-local oldScroll=Vector2.new()
-local function hidePalette()
-    popup.Visible=false
-    scroll.CanvasPosition=oldScroll
+local function box(parent,name,x,y,w,h,bg,r)
+    return rect("Frame",parent,name,x,y,w,h,bg,r)
 end
-for i,ore in ipairs(ores) do
-    local row=frame(orePage,"Ore"..i,0,(i-1)*34,326,32,card,8)
-    local switch=toggle(row,275,5)
-    switch(ore.on)
-    local b=button(row,"Filter",ore.title,48,0,278,32,nil,function()
-        ore.on=not ore.on
-        switch(ore.on)
-        forceRefresh=true
-    end,14)
-    b.TextXAlignment=Enum.TextXAlignment.Left
-    local pick=button(row,"ChooseColor","",0,0,46,32,nil,function()
-        picked=i
-        oldScroll=scroll.CanvasPosition
-        scroll.CanvasPosition=Vector2.new()
-        popupTitle.Text="Цвет • "..ore.title
-        popup.Visible=true
-    end)
-    swatches[i]=frame(pick,"Swatch",12,6,20,20,ore.color,6)
+local function stroke(f,c,t)
+    return make("UIStroke",f,{ApplyStrokeMode=Enum.ApplyStrokeMode.Border,Thickness=1,Color=c or white,Transparency=t or .73})
 end
-button(popup,"Back","×",274,10,40,34,card,hidePalette,19)
-for i,color in ipairs(palette) do
-    button(popup,"Color"..i,"",12+(i-1)%5*62,65+floor((i-1)/5)*61,53,51,color,function()
-        if picked then
-            ores[picked].color=color
-            swatches[picked].BackgroundColor3=color
-            ores[picked].repaint()
-            forceRefresh=true
-        end
-        hidePalette()
-    end)
+local function pane(parent,name,x,y,w,h)
+    local f=box(parent,name,x,y,w,h,glass,18)
+    f.BackgroundTransparency=.22
+    f.Active=true
+    stroke(f)
+    make("UIGradient",f,{Rotation=32,Color=ColorSequence.new({
+        ColorSequenceKeypoint.new(0,hex("504942")),ColorSequenceKeypoint.new(.42,hex("162931")),
+        ColorSequenceKeypoint.new(1,hex("1D3D47"))})})
+    f.BackgroundColor3=white
+    return f
 end
-label(popup,"Выбери цвет подсветки для этой руды.",8,258,310,48,13,muted,true)
-local function stepper(y,text,low,high,step,read,write,suffix)
-    local row=frame(settings,"Control",0,y,326,46,card,10)
-    label(row,text,12,0,166,46,13,ink)
-    local value=label(row,"",211,0,65,46,14,accent,true)
-    local function stepBy(n)
-        if n~=0 then
-            write(clamp(read()+n*step,low,high))
-            forceRefresh=true
-        end
-        value.Text=tostring(read())..suffix
-    end
-    button(row,"Minus","−",172,5,37,36,soft,function() stepBy(-1) end,18)
-    button(row,"Plus","+",278,5,37,36,soft,function() stepBy(1) end,18)
-    stepBy(0)
+local function textStyle(f,str,size,col,center,bold)
+    f.Text=str
+    f.TextSize=size
+    f.TextColor3=col or white
+    f.Font=bold and Enum.Font.GothamBold or Enum.Font.GothamMedium
+    f.TextXAlignment=center and Enum.TextXAlignment.Center or Enum.TextXAlignment.Left
+    f.TextTruncate=Enum.TextTruncate.AtEnd
+    return f
 end
-stepper(0,"Радиус в блоках",4,48,4,function() return radius end,function(n) radius=n end,"")
-stepper(51,"Прозрачность",0,90,5,function() return alpha end,function(n) alpha=n end,"%")
-stepper(102,"Лимит блоков",32,256,32,function() return limit end,function(n) limit=n end,"")
-local function bindRow(key,y,text)
-    local row=frame(settings,"Binding",0,y,326,43,card,10)
-    label(row,text,12,0,145,43,13,ink)
-    bindingButtons[key]=button(row,"Bind"..key,binds[key].Name,156,4,159,35,soft,function()
-        local old=capture
-        cancelBind()
-        if old~=key then
-            capture=key
-            bindingButtons[key].Text="Нажми клавишу"
-        end
-    end)
+local function label(p,str,x,y,w,h,size,col,center,bold)
+    return textStyle(rect("TextLabel",p,"Label",x,y,w,h),str,size,col,center,bold)
 end
-bindRow("power",154,"Подсветка")
-bindRow("menu",202,"Меню")
-local mineButton=button(minePage,"Start","",0,0,326,39,card,function()
-    if mine.on then stopMine() return end
-    local selected=false
-    for _,o in ipairs(ores) do if o.mine then selected=true break end end
-    if not selected then stopMine("Выбери руду") return end
-    if not enabled then toggleEnabled() end
-    mine.start()
-end,14)
-local mineText=label(minePage,"",0,42,326,28,12,muted,true)
-local stopBadge=button(badge,"StopMine","Стоп",0,44,177,33,hex("642E46"),function() stopMine() end,12)
-sale.line=label(badge,"",0,79,177,22,12,ink,true)
-sale.line.BackgroundTransparency=.1
-sale.line.BackgroundColor3=panelColor
-function mine.paint()
-    mineButton.Text=mine.on and "Остановить добычу" or "Запустить автомайн"
-    mineButton.TextColor3=mine.on and hex("FF9AAF") or accent
-    mineText.Text=mine.status
-    stopBadge.Visible=mine.on
-    local pickupNote=mine.lastPickup and os.clock()<mine.lastPickup.untilTime and mine.lastPickup.text
-    sale.line.Visible=mine.on and (sale.on or sale.failed==true or pickupNote~=nil and pickupNote~=false)
-    sale.line.Text=(sale.on or sale.failed) and sale.note or (pickupNote or "")
-    if mine.on then stopBadge.Text="Стоп  •  "..mine.status end
+local function button(p,name,str,x,y,w,h,fn,bg,size)
+    local b=textStyle(rect("TextButton",p,name,x,y,w,h,bg,11),str,size or 16,nil,true,true)
+    b.Active=true
+    b.AutoButtonColor=bg~=nil
+    if bg then b.BackgroundTransparency=.15 end
+    listen(b.Activated,fn)
+    return b
 end
-mine.paint()
-for i,ore in ipairs(ores) do
-    local x=(i-1)%2*165
-    local y=74+floor((i-1)/2)*41
-    local b
-    local function show()
-        b.TextColor3=ore.mine and ore.color or muted
-        b.BackgroundColor3=ore.mine and soft or card
-        b.Text=(ore.mine and "✓ " or "")..ore.title
-    end
-    b=button(minePage,"Pick"..i,"",x,y,161,36,card,function()
-        if mine.on then stopMine() end
-        ore.mine=not ore.mine
-        show()
-    end,12)
-    ore.mine=i==1
-    ore.repaint=show
-    show()
+local function move(f,x,y,w,h)
+    f.Position=UDim2.fromOffset(x,y)
+    f.Size=UDim2.fromOffset(w,h)
 end
-sale.button=button(minePage,"AutoSell","",0,279,326,34,card,function()
-    if mine.on then stopMine() end
-    sale.failed=nil
-    sale.on=not sale.on
-    sale.nextCheck=0
-    sale.note=sale.on and "Жду добычу" or ""
-    sale.paint()
-end,12)
-function sale.paint()
-    sale.button.Text="Автоселл • от 8 шт. • только добыча   "..(sale.on and "ВКЛ" or "ВЫКЛ")
-    sale.button.TextColor3=sale.on and accent or muted
-    sale.button.BackgroundColor3=sale.on and soft or card
+local function line(p,x,y,x2,y2,c,t)
+    local a,b=x2-x,y2-y
+    local f=box(p,"Line",(x+x2)/2,(y+y2)/2,math.sqrt(a*a+b*b),t,c)
+    f.AnchorPoint=Vector2.new(.5,.5)
+    f.Rotation=math.deg(math.atan2(b,a))
+    return f
 end
-sale.paint()
-label(minePage,"1-е лицо • Кирка в руке • H для остановки",0,314,326,26,12,muted,true)
-local fastButton
-local function paintFast()
-    fastButton.Text=perf.on and "FPS Boost • Вкл" or "FPS Boost • Выкл"
-    fastButton.TextColor3=perf.on and accent or muted
+local function part(v,name,dims,cf,c)
+    return make("Part",v,{Name=name,Anchored=true,CanCollide=false,CanQuery=false,CanTouch=false,
+        CastShadow=false,Size=dims,CFrame=cf,Color=c,Material=Enum.Material.SmoothPlastic})
 end
-fastButton=button(settings,"Fast","",0,251,161,40,card,function()
-    setFast(not perf.on)
-    paintFast()
-end,13)
-paintFast()
+local function viewport(p,x,y,w,h)
+    local v=rect("ViewportFrame",p,"Scene",x,y,w,h)
+    v.Ambient=hex("B7BFCB")
+    v.LightColor=hex("FFF8F0")
+    v.LightDirection=Vector3.new(-.36,-1,-.6)
+    local cam=make("Camera",v,{FieldOfView=22})
+    v.CurrentCamera=cam
+    return v,cam
+end
+-- All icons are local; no uploaded asset IDs or HTTP dependencies.
+local function initUI()
 
-do
-    local bright=button(settings,"Fullbright","",165,251,161,40,card,function()
-        perf.setBright(not perf.bright)
-    end,13)
-    function perf.paintLight()
-        bright.Text=perf.bright and "Fullbright • Вкл" or "Fullbright • Выкл"
-        bright.TextColor3=perf.bright and accent or muted
-        bright.BackgroundColor3=perf.bright and soft or card
+    local function logo(parent,x,y,width)
+        -- Horizontal slices of the two faces of the supplied lightning-cut letter.
+        local mark=box(parent,"Lucid",x,y,width,width*.85)
+        for _,poly in ipairs({{{0,1},{.17,.71},{.34,.59},{.24,.81},{.69,.39},{.52,.74},{1,.74},{.84,1}},
+            {{.095,.69},{.39,0},{.77,0},{.50,.47},{.44,.53},{.5,.38}}}) do
+            for i=0,35 do
+                local h=(i+.5)/36
+                local xs={}
+                for j,a in ipairs(poly) do
+                    local b=poly[j%#poly+1]
+                    if (a[2]<h)~=(b[2]<h) then xs[#xs+1]=a[1]+(b[1]-a[1])*(h-a[2])/(b[2]-a[2]) end
+                end
+                table.sort(xs)
+                for j=1,#xs,2 do
+                    local f=box(mark,"Edge",0,0,1,1,white)
+                    f.Position=UDim2.fromScale(xs[j],i/36)
+                    f.Size=UDim2.new(xs[j+1]-xs[j],0,1/36,1)
+                end
+            end
+        end
     end
+    local function cube(p,i,x,y,size)
+        local v,cam=viewport(p,x,y,size,size)
+        cam.CFrame=CFrame.lookAt(Vector3.new(4.5,4.2,5.6),Vector3.zero)
+        local ore=Color3.fromHex(Build.ores[i][2])
+        local stone=i==9 and hex("88443D") or i==10 and hex("674239") or hex("65717C")
+        if i==4 then ore=hex("151C24") end
+        part(v,"Core",Vector3.new(1.72,1.72,1.72),CFrame.new(),stone)
+        for face=1,3 do
+            local turn=face==1 and CFrame.new() or face==2 and CFrame.Angles(0,math.pi/2,0) or CFrame.Angles(-math.pi/2,0,0)
+            for k,spot in ipairs({{-2,2},{1,1},{2,-2},{-1,-1},{0,2},{-2,0},{0,-2},{2,2}}) do
+                local col=k<5 and ore or stone:Lerp(k%2==0 and white or Color3.new(),.17)
+                local u=spot[1]*.286*(face==2 and -1 or 1)
+                local pos=turn*CFrame.new(u,spot[2]*.286,.879)
+                part(v,"Pixel",Vector3.new(.27,.27,.11),pos,col)
+                if k<5 then
+                    part(v,"Edge",Vector3.new(.26,.09,.04),pos*CFrame.new(0,.085,.045),col:Lerp(white,.38))
+                end
+            end
+        end
+    end
+    local function toggle(p,x,y)
+        local rail=box(p,"Track",x,y,48,26,shade,14)
+        stroke(rail,nil,.82)
+        local dot=box(rail,"Thumb",3,3,20,20,white,11)
+        local last
+        return function(on)
+            on=not not on
+            if on==last then return end
+            rail.BackgroundColor3=on and mint or shade
+            local pos=UDim2.fromOffset(on and 25 or 3,3)
+            if last==nil then dot.Position=pos else Tween:Create(dot,TweenInfo.new(.12),{Position=pos}):Play() end
+            last=on
+        end
+    end
+    local function icon(p,n,x,y)
+        local f=box(p,"Icon",x,y,32,32)
+        local paths={
+            {{1,11,8,3,24,3,31,11,16,30,1,11,31,11},{8,3,16,30,24,3}},
+            {{3,29,25,7},{2,26,22,6},{10,3,18,3,28,13,30,21,24,14,16,7,10,3}},
+            {{1,6,31,6},{1,16,31,16},{1,26,31,26}},
+            {{6,3,22,3,22,9},{22,23,22,29,6,29,6,3},{12,16,31,16,25,10},{31,16,25,22}}
+        }
+        for _,path in ipairs(paths[n]) do
+            for i=1,#path-2,2 do line(f,path[i],path[i+1],path[i+2],path[i+3],white,2) end
+        end
+        if n==3 then for i,u in ipairs({9,24,13}) do box(f,"Grip",u-3,10*i-8,7,8,white,4) end end
+        return f
+    end
+    local root=box(screen,"Bounds",0,0,1,1)
+    root.Size=UDim2.fromScale(1,1)
+    local badge=pane(root,"Watermark",10,8,436,46)
+    badge.ZIndex=4
+    local badgeScale=make("UIScale",badge,{Scale=1})
+    logo(badge,13,10,30)
+    label(badge,"LUCID",52,0,76,46,19,white,false,true)
+    label(badge,"OpenCraft",137,0,102,46,16)
+    local fps=label(badge,"— FPS",238,0,86,46,16,white,true)
+    local ping=label(badge,"— ms",329,0,76,46,16,white,true)
+    for _,x in ipairs({123,232,326}) do box(badge,"Rule",x,11,1,24,muted).BackgroundTransparency=.6 end
+    local badgeTag=box(badge,"State",410,18,10,10,muted,6)
+    local badgeGrip=box(badge,"Open",0,0,390,46)
+    badgeGrip.Active=true
+    local stopBadge=button(badge,"Stop","",0,52,278,43,function() stopMine("Ручной стоп") end,hex("54303F"),15)
+    local openRoute
+    local mapBadge=button(badge,"Route","Маршрут",286,52,150,43,function() openRoute() end,shade,16)
+    sale.line=label(badge,"",0,100,436,32,14,mint,true)
+    sale.line.BackgroundTransparency=.18
+    panel=box(root,"Panel",0,0,1080,554)
+    panel.Active=true
+    local scale=make("UIScale",panel,{Scale=1})
+    local dock=pane(panel,"Navigation",0,0,108,554)
+    local brand=box(dock,"Logo",25,22,58,56)
+    logo(brand,1,1,56)
+    local header=pane(panel,"Header",126,0,954,66)
+    local head=box(header,"Grip",0,0,405,66)
+    head.Active=true
+    local title=label(head,"Руды",20,0,292,66,26,white,false,true)
+    local count=label(head,"",219,0,168,66,16,muted)
+    local power=box(header,"Power",584,0,292,66)
+    label(power,"Подсветка",0,0,128,66,18)
+    local bindCaption=label(power,"X",126,14,96,38,14,white,true)
+    local powerSwitch=toggle(power,233,20)
+    local pages=rect("ScrollingFrame",panel,"Pages",126,82,954,444)
+    pages.CanvasSize=UDim2.fromOffset(0,444)
+    pages.ScrollBarThickness=3
+    pages.ScrollBarImageColor3=mint
+    pages.ScrollingDirection=Enum.ScrollingDirection.Y
+    pages.ClipsDescendants=true
+    local children,tabs,lights={},{},{}
+    for i,name in ipairs({"Ores","AutoMine","Settings","Route"}) do children[i]=box(pages,name,0,0,954,444) end
+    local orePage,minePage,settings,detail=table.unpack(children)
+    footer=label(panel,"",126,528,954,24,14,white,true)
+    footer.BackgroundTransparency=.24
+    make("UICorner",footer,{CornerRadius=UDim.new(0,10)})
+    local overlay=box(panel,"Overlay",0,0,1080,554,hex("071119"),18)
+    overlay.ZIndex=9
+    overlay.BackgroundTransparency=.25
+    overlay.Active=true
+    overlay.Visible=false
+    local popup=pane(overlay,"Palette",0,0,442,298)
+    popup.AnchorPoint=Vector2.new(.5,.5)
+    popup.Position=UDim2.fromScale(.5,.5)
+    local popupTitle=label(popup,"",20,4,340,50,19,white,false,true)
+    local picked,capture,slide
+    local bindingButtons={}
+    local function cancelBind()
+        capture=nil
+        for key,b in pairs(bindingButtons) do b.Text=binds[key].Name end
+        bindCaption.Text=binds.power.Name
+    end
+    -- CharacterController.frameUpdate (p244) applies LockCenter every frame on PC.
+    -- OpenCraftCharacter is scheduled at Camera + 1 in the second dump.
+    local function showMouse()
+        if not alive or not screen.Parent or not panel.Visible or not screen.Enabled
+            or not pointer.focused or GuiService.MenuIsOpen then return end
+        if Input.MouseBehavior~=Enum.MouseBehavior.Default then Input.MouseBehavior=Enum.MouseBehavior.Default end
+        if not Input.MouseIconEnabled then Input.MouseIconEnabled=true end
+    end
+    syncMouse=function()
+        if not (alive and screen.Parent and screen.Enabled and panel.Visible and Input.MouseEnabled and pointer.focused)
+            or GuiService.MenuIsOpen then
+            releaseMouse()
+            return
+        end
+        if pointer.bound then return end
+        pointer.before={behavior=Input.MouseBehavior,icon=Input.MouseIconEnabled}
+        pointer.modal.Modal=true
+        Run:BindToRenderStep(pointer.step,Enum.RenderPriority.Last.Value+1,showMouse)
+        pointer.bound=true
+        showMouse()
+    end
+    local layout
+    setOpen=function(value)
+        cancelBind()
+        overlay.Visible=false
+        slide=nil
+        panel.Visible=value
+        if mine.paint then mine.paint() end
+        if not value and layout and mine.on then layout() end
+        if value then ui.nextMap=0 end
+        syncMouse()
+    end
+    local function setTab(n)
+        cancelBind()
+        overlay.Visible=false
+        slide=nil
+        ui.page=n
+        pages.CanvasPosition=Vector2.zero
+        title.Text=({"Руды","AutoMine","Настройки","Маршрут"})[n]
+        power.Visible=n==1
+        for i,page in ipairs(children) do
+            page.Visible=n==i
+            if tabs[i] then
+                local active=i==(n==4 and 2 or n)
+                tabs[i].BackgroundTransparency=active and .5 or 1
+                lights[i].Visible=active
+            end
+        end
+        ui.nextMap=0
+        if layout then layout() end
+        if mine.paint then mine.paint() end
+    end
+    openRoute=function() setTab(4) setOpen(true) end
+    for i,name in ipairs({"Руды","AutoMine","Настройки"}) do
+        local b=button(dock,"Nav"..i,"",7,104+(i-1)*110,94,92,function() setTab(i) end,hex("347566"))
+        tabs[i]=b
+        lights[i]=box(b,"Active",0,15,4,62,mint,2)
+        icon(b,i,31,11)
+        label(b,name,2,52,90,32,14,white,true,true)
+    end
+    local exit=button(dock,"Unload","",7,469,94,70,close)
+    icon(exit,4,31,8)
+    label(exit,"Выгрузить",2,41,90,24,13,muted,true)
+    local back=button(header,"Back","‹",6,7,50,52,function() setTab(2) end,nil,32)
+    pointer.modal=button(header,"Minimize","×",892,6,54,54,function() setOpen(false) end,nil,30)
+    toggleEnabled=function()
+        enabled=not enabled
+        powerSwitch(enabled)
+        badgeTag.BackgroundColor3=enabled and mint or muted
+        forceRefresh=true
+        if not enabled then stopMine() reset() end
+        footer.Text=enabled and "Поиск руды…" or "Подсветка выключена"
+    end
+    button(power,"Toggle","",0,0,292,66,toggleEnabled)
+    button(badge,"QuickToggle","",391,0,45,46,toggleEnabled)
+    local tiles,swatches={},{}
+    local function countOre()
+        local n=0
+        for _,ore in ipairs(ores) do if ore.on then n+=1 end end
+        return n.." / "..#ores
+    end
+    for i,ore in ipairs(ores) do
+        local tile=pane(orePage,"Ore"..i,0,0,178,214)
+        tiles[i]=tile
+        local edge=tile:FindFirstChildOfClass("UIStroke")
+        local flip=toggle(tile,116,14)
+        cube(tile,i,24,43,130)
+        label(tile,ore.title,3,169,172,40,i==10 and 16 or 19,white,true,true)
+        local function paint()
+            flip(ore.on)
+            edge.Color=ore.on and mint or white
+            edge.Transparency=ore.on and .2 or .76
+            if ui.page==1 then count.Text=countOre() end
+        end
+        button(tile,"Filter","",0,0,178,214,function()
+            ore.on=not ore.on
+            paint()
+            forceRefresh=true
+        end)
+        local chooseColor=button(tile,"ChooseColor","",0,0,62,54,function()
+            picked=i
+            popupTitle.Text="Цвет • "..ore.title
+            overlay.Visible=true
+        end)
+        swatches[i]=box(chooseColor,"Swatch",16,16,22,22,ore.color,12)
+        paint()
+    end
+    button(popup,"Close","×",380,4,54,48,function() overlay.Visible=false end,nil,25)
+    for i,color in ipairs(palette) do
+        button(popup,"Color"..i,"",22+(i-1)%5*81,62+floor((i-1)/5)*77,72,65,function()
+            if picked then
+                ores[picked].color=color
+                swatches[picked].BackgroundColor3=color
+                forceRefresh=true
+                ores[picked].repaint()
+            end
+            overlay.Visible=false
+        end,color)
+    end
+    local mineButton=button(header,"Start","",566,10,306,46,function()
+        if mine.on then stopMine("Ручной стоп") return end
+        for _,o in ipairs(ores) do
+            if o.mine then
+                if not enabled then toggleEnabled() end
+                mine.start()
+                return
+            end
+        end
+        stopMine("Выбери руду")
+    end,shade,17)
+    local picker=pane(minePage,"Targets",1,1,503,442)
+    label(picker,"Что добывать",20,4,300,58,22,white,false,true)
+    local pickedCount=label(picker,"",366,5,114,54,17,muted,true)
+    for i,ore in ipairs(ores) do
+        ore.mine=i==1
+        local b=button(picker,"Pick"..i,"",15+floor((i-1)/5)*241,65+(i-1)%5*74,231,65,function()
+            if mine.on then stopMine("Выбор изменён") end
+            ore.mine=not ore.mine
+            ore.repaint()
+        end,shade)
+        local edge=stroke(b)
+        cube(b,i,4,7,50)
+        local name=label(b,ore.title,58,0,131,65,i==10 and 15 or 17,white,false,true)
+        name.TextWrapped=true
+        local tick=label(b,"",194,19,26,26,17,glass,true,true)
+        make("UICorner",tick,{CornerRadius=UDim.new(1,0)})
+        stroke(tick,nil,.4)
+        function ore.repaint()
+            b.BackgroundColor3=ore.mine and hex("226053") or shade
+            b.BackgroundTransparency=ore.mine and .24 or .62
+            edge.Color=ore.mine and mint or white
+            edge.Transparency=ore.mine and .14 or .82
+            tick.Text=ore.mine and "✓" or ""
+            tick.BackgroundColor3=mint
+            tick.BackgroundTransparency=ore.mine and 0 or 1
+            local n=0
+            for _,o in ipairs(ores) do if o.mine then n+=1 end end
+            pickedCount.Text=n.." / "..#ores
+        end
+        ore.repaint()
+    end
+    local preview=pane(minePage,"RoutePreview",518,1,435,234)
+    label(preview,"Маршрут",18,0,182,50,21,white,false,true)
+    local previewStatus=label(preview,"",183,0,230,50,14,mint)
+    previewStatus.TextXAlignment=Enum.TextXAlignment.Right
+    ui.preview=previewStatus
+    local auto=pane(minePage,"SalePanel",518,249,435,194)
+    label(auto,"Автоселл",19,2,205,50,21,white,false,true)
+    local sellFlip=toggle(auto,363,15)
+    local saleTrack=box(auto,"Progress",21,64,318,12,shade,6)
+    local saleFill=box(saleTrack,"Fill",0,0,0,12,mint,6)
+    local amount=label(auto,"",344,46,80,46,17,white,true)
+    label(auto,"Только добыча",20,87,222,38,16)
+    label(auto,"Резерв блоков",20,121,222,38,16)
+    label(auto,tostring(Build.sale.stack),351,121,70,38,17,white,true,true)
+    local saleNote=label(auto,"",20,156,396,28,14,muted)
+    sale.button=button(auto,"AutoSell","",0,0,435,88,function()
+        if mine.on then stopMine("Настройки продажи изменены") end
+        sale.failed=false
+        sale.on=not sale.on
+        sale.nextCheck=0
+        sale.note=sale.on and "Жду добычу" or ""
+        sale.paint()
+    end)
+    function sale.paint()
+        sellFlip(sale.on)
+        local n=sale.progress and sale.progress() or 0
+        amount.Text=n.." / "..Build.sale.threshold
+        saleFill.Size=UDim2.fromScale(min(1,n/Build.sale.threshold),1)
+        saleNote.Text=sale.note
+    end
+    local mapCard=pane(detail,"FullRoute",1,1,652,442)
+    label(mapCard,"Весь маршрут",18,0,238,54,21,white,false,true)
+    ui.mapTarget=label(mapCard,"",260,0,367,54,16,mint)
+    ui.mapTarget.TextXAlignment=Enum.TextXAlignment.Right
+    local function scene(p,x,y,w,h)
+        local v,cam=viewport(p,x,y,w,h)
+        local layer=box(p,"Overlay",x,y,w,h)
+        layer.ClipsDescendants=true
+        local hint=label(layer,"",6,0,w-12,h,16,muted,true)
+        hint.TextWrapped=true
+        return {v=v,cam=cam,layer=layer,w=w,h=h,hint=hint,bars={},models={}}
+    end
+    ui.mini=scene(preview,6,49,423,178)
+    ui.full=scene(mapCard,5,53,642,323)
+    button(preview,"Expand","",0,0,435,234,openRoute)
+    line(mapCard,19,406,46,406,mint,4)
+    label(mapCard,"Пройдено",53,384,100,44,15)
+    for i=0,2 do line(mapCard,157+i*10,406,163+i*10,406,white,3) end
+    label(mapCard,"Впереди",195,384,94,44,15)
+    local function zoom(delta)
+        ui.zoom=clamp(ui.zoom+delta,1,5)
+        ui.follow=ui.zoom>1
+        ui.nextMap=0
+    end
+    button(mapCard,"Plus","+",428,381,58,50,function() zoom(.5) end,shade,24)
+    button(mapCard,"Minus","−",497,381,58,50,function() zoom(-.5) end,shade,24)
+    button(mapCard,"Focus","◎",566,381,64,50,function()
+        ui.follow=not ui.follow
+        ui.zoom=ui.follow and 2 or 1
+        ui.nextMap=0
+    end,shade,26)
+    local stats=pane(detail,"Session",668,1,285,442)
+    label(stats,"За сессию",20,0,247,56,22,white,false,true)
+    local function metric(y,str,c)
+        box(stats,"Rule",16,y,253,1,muted).BackgroundTransparency=.74
+        local heading=label(stats,str,20,y+3,249,29,15,muted)
+        return label(stats,"0",20,y+28,245,43,28,c,false,true),heading
+    end
+    local clockLabel=metric(56,"Время",white)
+    local gainLabel,gainTitle=metric(133,"Подобрано с целей",mint)
+    local blocksLabel=metric(210,"Вскопано блоков",white)
+    local oreLabel=label(stats,"",20,280,252,28,14,muted)
+    label(stats,"Цель",20,311,60,44,16,white,false,true)
+
+    local function adjust(n) ui.goal=clamp(ui.goal+n,1,999999) mine.paint() end
+    button(stats,"Less","−",78,311,44,44,function() adjust(-1) end,shade,21)
+    button(stats,"More","+",217,311,46,44,function() adjust(1) end,shade,21)
+    local target=rect("TextBox",stats,"Goal",123,311,92,44)
+    textStyle(target,"512",18,mint,true,true)
+    target.ClearTextOnFocus=true
+
+    listen(target.FocusLost,function()
+        local n=tonumber(target.Text)
+        if n and n%1==0 and n>=1 and n<=999999 then ui.goal=n end
+        target.Text=tostring(ui.goal)
+        mine.paint()
+    end)
+    local progress=box(stats,"Track",19,375,247,13,shade,7)
+    local filled=box(progress,"Fill",0,0,0,13,mint,7)
+    local ratio=label(stats,"",20,393,173,39,16)
+    local percent=label(stats,"",198,393,75,39,16,mint,true,true)
+    function mine.paint()
+        local m=mine.on
+        local n=ui.page
+        mineButton.Visible=n==2 or n==4
+        mineButton.Text=m and "■   Остановить   [H]" or "Запустить AutoMine"
+        mineButton.BackgroundColor3=m and hex("643B49") or hex("216759")
+        stopBadge.Visible=m and not panel.Visible
+        mapBadge.Visible=m and not panel.Visible
+        stopBadge.Text="Стоп  •  "..mine.status
+        local pickup=mine.lastPickup
+        sale.line.Text=(sale.on or sale.failed) and sale.note or (pickup and os.clock()<pickup.untilTime and pickup.text or "")
+        sale.line.Visible=m and not panel.Visible and sale.line.Text~=""
+        sale.paint()
+        count.Text=n==1 and countOre() or n==3 and "" or mine.status
+        if not count.Visible and (n==2 or n==4) then footer.Text=mine.status end
+        local s=ui.session
+        local blocks=s and s.blocks or 0
+        local t=s and floor((s.ended or os.clock())-s.started) or 0
+        clockLabel.Text=string.format("%02d:%02d:%02d",floor(t/3600),floor(t/60)%60,t%60)
+        gainLabel.Text=s and s.untracked and "≥ "..s.items or tostring(s and s.items or 0)
+        gainTitle.Text=s and s.items>0 and s.items==s.diamonds and "Подобрано алмазов" or "Подобрано с целей"
+        blocksLabel.Text=tostring(blocks)
+        oreLabel.Text="Из них руды  •  "..(s and s.ores or 0)
+        if not target:IsFocused() then target.Text=tostring(ui.goal) end
+        local k=min(1,blocks/ui.goal)
+        filled.Size=UDim2.fromScale(k,1)
+        ratio.Text=blocks.." / "..ui.goal
+        percent.Text=floor(100*k).."%"
+    end
+    local view=pane(settings,"Display",1,1,503,442)
+    label(view,"Подсветка",20,0,350,68,23,white,false,true)
+    local function stepper(y,name,lo,hi,step,get,set,unit)
+        local f=box(view,"Setting",20,y,463,114)
+        label(f,name,0,0,314,40,18)
+        local value=label(f,"",343,0,120,40,18,mint)
+        value.TextXAlignment=Enum.TextXAlignment.Right
+        local rail=box(f,"Slider",66,64,331,7,shade,4)
+        local fill=box(rail,"Fill",0,0,1,7,mint,4)
+        local dot=box(rail,"Thumb",0,-7,21,21,white,11)
+        dot.AnchorPoint=Vector2.new(.5,0)
+        local function apply(x)
+            set(clamp(lo+math.round((x-lo)/step)*step,lo,hi))
+            local t=(get()-lo)/(hi-lo)
+            fill.Size=UDim2.fromScale(t,1)
+            dot.Position=UDim2.new(t,0,0,-7)
+            value.Text=tostring(get())..unit
+            forceRefresh=true
+        end
+        local hit=box(f,"Drag",53,43,357,50)
+        hit.Active=true
+        listen(hit.InputBegan,function(input)
+            if input.UserInputType~=Enum.UserInputType.MouseButton1 and input.UserInputType~=Enum.UserInputType.Touch then return end
+            slide={input=input,update=function(pos)
+                local t=clamp((pos.X-rail.AbsolutePosition.X)/max(1,rail.AbsoluteSize.X),0,1)
+                apply(lo+(hi-lo)*t)
+            end}
+            slide.update(input.Position)
+        end)
+        button(f,"Decrease","−",0,43,50,50,function() apply(get()-step) end,shade,23)
+        button(f,"Increase","+",413,43,50,50,function() apply(get()+step) end,shade,23)
+        apply(get())
+    end
+    stepper(75,"Радиус в блоках",4,48,4,function() return radius end,function(n) radius=n end,"")
+    stepper(192,"Прозрачность",0,90,5,function() return alpha end,function(n) alpha=n end,"%")
+    stepper(309,"Лимит блоков",32,256,32,function() return limit end,function(n) limit=n end,"")
+    local keyboard=pane(settings,"Binds",518,1,435,234)
+    label(keyboard,"Клавиши",20,0,300,58,22,white,false,true)
+    for i,k in ipairs({"menu","power","stop"}) do
+        local y=60+(i-1)*55
+        label(keyboard,({"Меню","Подсветка","Стоп AutoMine"})[i],20,y,220,47,17)
+        if i==3 then label(keyboard,"H",242,y,173,47,17,muted,true,true)
+        else
+            bindingButtons[k]=button(keyboard,"Bind"..k,"",242,y,173,47,function()
+                cancelBind()
+                capture=k
+                bindingButtons[k].Text="Нажми клавишу"
+            end,shade,15)
+        end
+    end
+    local graphics=pane(settings,"Graphics",518,249,435,194)
+    label(graphics,"Графика",20,0,215,58,22,white,false,true)
+    label(graphics,"FPS Boost",20,60,280,56,18)
+    label(graphics,"Fullbright",20,122,280,56,18)
+    local fast,bright=toggle(graphics,361,75),toggle(graphics,361,137)
+    function perf.paintLight() bright(perf.bright) end
+    fast(perf.on)
     perf.paintLight()
-end
-button(settings,"Exit","Выгрузить LUCID",0,300,326,39,hex("392430"),close,13).TextColor3=hex("FF9AAF")
-setTab(1)
-listen(Input.InputBegan,function(input,processed)
-    if mine.on then
-        local code=input.KeyCode
-        if code==Enum.KeyCode.H or code==Enum.KeyCode.W or code==Enum.KeyCode.A or code==Enum.KeyCode.S
-            or code==Enum.KeyCode.D or code==Enum.KeyCode.Space or input.UserInputType==Enum.UserInputType.MouseButton1
-            or input.UserInputType==Enum.UserInputType.Touch then
+    button(graphics,"Fast","",0,56,435,60,function() setFast(not perf.on) fast(perf.on) end)
+    button(graphics,"Light","",0,118,435,62,function() perf.setBright(not perf.bright) end)
+    local moving,movedPanel,movedBadge
+    local W,H=1080,554
+    local function place(obj,x,y)
+        local area=root.AbsoluteSize
+        local onBadge=obj==badge
+        local s=onBadge and badgeScale.Scale or scale.Scale
+        local w,h=onBadge and 436 or W,onBadge and (mine.on and 132 or 46) or H
+        obj.Position=UDim2.fromOffset(clamp(x,0,max(0,area.X-w*s)),clamp(y,0,max(0,area.Y-h*s)))
+    end
+    local groups={}
+    local function fit(f,x,y,s)
+        if not groups[f] then groups[f]=make("UIScale",f,{Scale=1}) end
+        groups[f].Scale=s
+        f.Position=UDim2.fromOffset(x,y)
+    end
+    function ui.metrics(x,y,touch)
+        local tall=y>x*1.04
+        local w=tall and 560 or 1080
+        local b=min(touch and .76 or 1.22,(x-16)/436,(y-8)/140)
+        b=max(.05,b)
+        local top=math.ceil(46*b)+14
+        local minH=tall and 810 or (touch and 390 or 554)
+        local s=max(.05,min((x-18)/w,(y-top-10)/minH,touch and .84 or 1.32))
+        return tall,w,clamp(floor((y-top-10)/s),minH,tall and 1220 or 554),s,b,top
+    end
+    local dockScale=make("UIScale",dock,{Scale=1})
+    layout=function()
+        local a=root.AbsoluteSize
+        if a.X<32 or a.Y<64 then return end
+        local tall,w,h,s,b,top=ui.metrics(a.X,a.Y,Input.TouchEnabled and not Input.KeyboardEnabled)
+        W,H=w,h
+        scale.Scale=s
+        badgeScale.Scale=b
+        local factor=tall and 1 or H/554
+        dockScale.Scale=factor
+        move(dock,54*(1-factor),0,tall and W or 108,tall and 98 or 554)
+        brand.Position=tall and UDim2.fromOffset(13,23) or UDim2.fromOffset(25,22)
+        for i,tab in ipairs(tabs) do
+            move(tab,tall and 88+(i-1)*123 or 7,tall and 3 or 104+(i-1)*110,94,92)
+        end
+        move(exit,tall and 458 or 7,tall and 14 or 469,94,70)
+        local left=tall and 0 or 126
+        local width=W-left
+        local topY=tall and 110 or 0
+        move(header,left,topY,width,66)
+        move(head,0,0,tall and 180 or 405,66)
+        back.Visible=ui.page==4
+        move(title,ui.page==4 and 54 or 20,0,tall and 148 or 230,66)
+        title.TextSize=tall and 21 or 26
+        count.Visible=not tall
+        move(count,ui.page==1 and 119 or 222,0,320,66)
+        move(power,width-370,0,292,66)
+        move(mineButton,width-(tall and 334 or 388),10,tall and 264 or 306,46)
+        move(pointer.modal,width-62,6,54,54)
+        local pageH=H-topY-110
+        move(pages,left,topY+82,width,pageH)
+        move(footer,left,H-26,width,24)
+        if tall and ui.page~=1 and ui.page~=3 then footer.Text=mine.status end
+        local heights=tall and {908,1050,1050,950} or {444,444,444,444}
+        pages.CanvasSize=UDim2.fromOffset(0,heights[ui.page])
+        for i,c in ipairs(children) do c.Size=UDim2.fromOffset(width,heights[i]) end
+        for i,tile in ipairs(tiles) do
+            local cols=tall and 3 or 5
+            tile.Position=UDim2.fromOffset(2+(i-1)%cols*(tall and 188 or 193),2+floor((i-1)/cols)*227)
+        end
+        for _,f in ipairs({picker,view}) do fit(f,tall and 6 or 1,1,tall and 1.08 or 1) end
+        for _,f in ipairs({preview,keyboard}) do fit(f,tall and 6 or 518,tall and 494 or 1,tall and 1.25 or 1) end
+        for _,f in ipairs({auto,graphics}) do fit(f,tall and 6 or 518,tall and 799 or 249,tall and 1.25 or 1) end
+        fit(mapCard,tall and 5 or 1,1,tall and .84 or 1)
+        fit(stats,tall and 5 or 668,tall and 390 or 1,tall and 1.25 or 1)
+        stats.Size=UDim2.fromOffset(tall and 437 or 285,442)
+        for _,f in ipairs({clockLabel,gainLabel,blocksLabel}) do
+            f.TextXAlignment=tall and Enum.TextXAlignment.Right or Enum.TextXAlignment.Left
+            f.Size=UDim2.fromOffset(tall and 394 or 245,43)
+        end
+        progress.Size=UDim2.fromOffset(tall and 396 or 247,13)
+        move(percent,tall and 343 or 198,393,75,39)
+
+        panel.Size=UDim2.fromOffset(w,h)
+        overlay.Size=panel.Size
+        place(panel,movedPanel and panel.Position.X.Offset or (a.X-w*s)/2,movedPanel and panel.Position.Y.Offset or top+(a.Y-top-h*s)/2)
+        place(badge,movedBadge and badge.Position.X.Offset or 10,movedBadge and badge.Position.Y.Offset or 6)
+        ui.nextMap=0
+    end
+    local function press(input)
+        return input.UserInputType==Enum.UserInputType.MouseButton1 or input.UserInputType==Enum.UserInputType.Touch
+    end
+    local function drag(handle,f)
+        listen(handle.InputBegan,function(input)
+            if moving or not press(input) then return end
+            moving={input=input,obj=f,origin=f.Position,start=input.Position}
+        end)
+    end
+    drag(badgeGrip,badge)
+    drag(head,panel)
+    local function changes(d,input)
+        return d and (input==d.input or (d.input.UserInputType==Enum.UserInputType.MouseButton1
+            and input.UserInputType==Enum.UserInputType.MouseMovement))
+    end
+    listen(Input.InputChanged,function(input)
+        if changes(slide,input) then slide.update(input.Position) end
+        if not changes(moving,input) then return end
+        local d=input.Position-moving.start
+        if not moving.moved and d.Magnitude<6 then return end
+        moving.moved=true
+        if moving.obj==panel then movedPanel=true else movedBadge=true end
+        place(moving.obj,moving.origin.X.Offset+d.X,moving.origin.Y.Offset+d.Y)
+    end)
+    listen(Input.InputEnded,function(input)
+        if slide and input==slide.input then slide=nil end
+        if moving and input==moving.input then
+            if moving.obj==badge and not moving.moved then setOpen(not panel.Visible) end
+            moving=nil
+        end
+    end)
+    local function overUI(pos)
+        for _,o in ipairs(guiRoot:GetGuiObjectsAtPosition(pos.X,pos.Y)) do
+            if o:IsDescendantOf(screen) and o~=root then return true end
+        end
+        return false
+    end
+    listen(Input.InputBegan,function(input,processed)
+        local key=input.KeyCode
+        if mine.on and (key==Enum.KeyCode.H or ((key==Enum.KeyCode.W or key==Enum.KeyCode.S
+            or key==Enum.KeyCode.A or key==Enum.KeyCode.D or key==Enum.KeyCode.Space) and not Input:GetFocusedTextBox())
+            or (press(input) and not overUI(input.Position))) then
             stopMine("Ручной стоп")
             return
         end
-    end
-    if not pointer.focused or GuiService.MenuIsOpen or not screen.Enabled then return end
-    if input.UserInputType~=Enum.UserInputType.Keyboard or Input:GetFocusedTextBox() then return end
-    local code=input.KeyCode
-    if capture then
-        if code==Enum.KeyCode.Escape then cancelBind() return end
-        if code==Enum.KeyCode.Unknown or code==Enum.KeyCode.H then return end
-        local other=capture=="power" and "menu" or "power"
-        if binds[other]==code then
-            bindingButtons[capture].Text="Уже занято"
-            return
-        end
-        binds[capture]=code
-        cancelBind()
-    elseif code==binds.menu then
-        setOpen(not panel.Visible)
-    elseif code==binds.power and (not processed or panel.Visible) then
-        toggleEnabled()
-    end
-end)
-
--- Positions are screen pixels. Size bounds use the ScreenGui safe area.
-local drag, movedPanel, movedBadge = nil,false,false
-local function place(obj,x,y)
-    local area=root.AbsoluteSize
-    local s=obj==badge and badgeScale.Scale or scale.Scale
-    local w,h=obj==badge and 177 or W,obj==badge and 40 or currentHeight
-    obj.Position=UDim2.fromOffset(clamp(x,0,max(0,area.X-w*s)),clamp(y,0,max(0,area.Y-h*s)))
-end
-local function layout()
-    local a=root.AbsoluteSize
-    if a.X<1 or a.Y<1 then return end
-    badgeScale.Scale=min(1,a.X/180,a.Y/44)
-    scale.Scale=max(0.1,min(1,(a.X-12)/W,(a.Y-60)/283))
-    currentHeight=clamp(floor((a.Y-60)/scale.Scale),283,H)
-    panel.Size=UDim2.fromOffset(W,currentHeight)
-    scroll.Size=UDim2.fromOffset(332,currentHeight-186)
-    footer.Position=UDim2.fromOffset(14,currentHeight-37)
-    place(badge,movedBadge and badge.Position.X.Offset or 12,movedBadge and badge.Position.Y.Offset or 6)
-    place(panel,movedPanel and panel.Position.X.Offset or 12,movedPanel and panel.Position.Y.Offset or 54)
-end
-local function draggable(handle,obj)
-    listen(handle.InputBegan,function(input)
-        local kind=input.UserInputType
-        if drag or (kind~=Enum.UserInputType.MouseButton1 and kind~=Enum.UserInputType.Touch) then return end
-        drag={input=input,obj=obj,origin=obj.Position,start=input.Position,moved=false}
+        if not pointer.focused or GuiService.MenuIsOpen or not screen.Enabled or Input:GetFocusedTextBox()
+            or input.UserInputType~=Enum.UserInputType.Keyboard then return end
+        if capture then
+            if key==Enum.KeyCode.Escape then cancelBind() return end
+            if key==Enum.KeyCode.Unknown or key==Enum.KeyCode.H then return end
+            local other=capture=="power" and "menu" or "power"
+            if binds[other]==key then bindingButtons[capture].Text="Уже занято" return end
+            binds[capture]=key
+            cancelBind()
+        elseif key==binds.menu then setOpen(not panel.Visible)
+        elseif key==binds.power and (not processed or panel.Visible) then toggleEnabled() end
     end)
-end
-local badgeGrip=frame(badge,"Open",0,0,120,40)
-badgeGrip.Active=true
--- Drag and tap share one gesture, so releasing a dragged badge never toggles the menu.
-draggable(badgeGrip,badge)
-draggable(head,panel)
-listen(Input.InputChanged,function(input)
-    if not drag then return end
-    if input~=drag.input and not (drag.input.UserInputType==Enum.UserInputType.MouseButton1
-        and input.UserInputType==Enum.UserInputType.MouseMovement) then return end
-    local delta=input.Position-drag.start
-    if not drag.moved and delta.Magnitude<6 then return end
-    drag.moved=true
-    if drag.obj==panel then movedPanel=true else movedBadge=true end
-    place(drag.obj,drag.origin.X.Offset+delta.X,drag.origin.Y.Offset+delta.Y)
-end)
-listen(Input.InputEnded,function(input)
-    if drag and (input==drag.input or (input.UserInputType==Enum.UserInputType.MouseButton1
-        and drag.input.UserInputType==Enum.UserInputType.MouseButton1)) then
-        if drag.obj==badge and not drag.moved then setOpen(not panel.Visible) end
-        drag=nil
+    local frames,elapsed,lastNet=0,0,-10
+    function ui.tick(now,dt)
+        frames+=1
+        elapsed+=dt
+        if elapsed>=.6 then
+            fps.Text=math.round(frames/elapsed).." FPS"
+            frames,elapsed=0,0
+            if now-lastNet>1.5 then
+                lastNet=now
+                local ok,v=pcall(function() return player:GetNetworkPing() end)
+                ping.Text=ok and type(v)=="number" and v>=0 and v<60 and math.round(v*1000).." ms" or "— ms"
+            end
+        end
+        if mine.on and now>=(ui.nextSample or 0) then
+            ui.nextSample=now+.10
+            ui.track()
+        end
+        if panel.Visible and (ui.page==2 or ui.page==4) and now>=(ui.nextMap or 0) then
+            ui.nextMap=now+((perf.slow or Input.TouchEnabled) and .42 or .25)
+            local ok,err=pcall(ui.draw,now)
+            if not ok then
+                ui.nextMap=now+2
+                warn("[LUCID] Локатор • "..tostring(err))
+            end
+        end
     end
-end)
-listen(Input.WindowFocusReleased,function()
-    drag=nil
-    pointer.focused=false
-    if mine.on then stopMine("Нет фокуса") end
-    cancelBind()
-    releaseMouse()
-end)
-listen(Input.WindowFocused,function() pointer.focused=true syncMouse() end)
-listen(GuiService.MenuOpened,function() if mine.on then stopMine("Пауза") end releaseMouse() end)
-listen(GuiService.MenuClosed,syncMouse)
-listen(screen:GetPropertyChangedSignal("Enabled"),function()
-    if not screen.Enabled and mine.on then stopMine("Пауза") end
-    syncMouse()
-end)
-listen(Input:GetPropertyChangedSignal("MouseEnabled"),syncMouse)
-listen(root:GetPropertyChangedSignal("AbsoluteSize"),layout)
-layout()
+    setTab(1)
+    listen(Input.WindowFocusReleased,function()
+        moving,slide=nil,nil
+        pointer.focused=false
+        if mine.on then stopMine("Нет фокуса") end
+        cancelBind()
+        releaseMouse()
+    end)
+    listen(Input.WindowFocused,function() pointer.focused=true syncMouse() end)
+    listen(GuiService.MenuOpened,function() if mine.on then stopMine("Пауза") end releaseMouse() end)
+    listen(GuiService.MenuClosed,syncMouse)
+    listen(screen:GetPropertyChangedSignal("Enabled"),function()
+        if not screen.Enabled and mine.on then stopMine("Пауза") end
+        syncMouse()
+    end)
+    listen(Input:GetPropertyChangedSignal("MouseEnabled"),syncMouse)
+    listen(root:GetPropertyChangedSignal("AbsoluteSize"),layout)
+    layout()
 
+end
+initUI()
 local mode,dimension,issue="parts",nil,"Загрузка"
 local lastResolve,resolving=-10,false
 local function usable(a)
@@ -1257,6 +1640,7 @@ local function module(parent,name)
     if ok and type(value)=="table" then return value end
 end
 local function useApi(a,map)
+    if api and api~=a and mine.on then stopMine("Мир изменился") end
     if changed then changed:Disconnect() changed=nil end
     reset()
     api,ids,dimension,client.seed=a,map,a.Dimension,a.Seed
@@ -1676,8 +2060,249 @@ local function where(root)
         end
     end
 end
+-- Compact route recorder. Y is up, grid units are blocks. Only the current
+-- path is predicted; history is taken from the character, never the planner.
+do
+    function ui.track()
+        local s=ui.session
+        local c=player.Character
+        local r=c and c:FindFirstChild("HumanoidRootPart")
+        if not s or not r or s.ended then return end
+        local p=r.Position/B
+        if not (math.abs(p.X)<1e7 and math.abs(p.Y)<1e7 and math.abs(p.Z)<1e7) then return end
+        local q=cell(floor(p.X),floor(p.Y),floor(p.Z))
+        local a=s.trail[#s.trail]
+        if a and (math.abs(q.x-a.x)+math.abs(q.z-a.z)+math.abs(q.y-a.y)>8) then
+            -- Do not join the ends of a teleport with a fictitious tunnel.
+            s.trail={}
+        end
+        ui.sample(s,q)
+        local d=r.CFrame.LookVector
+        s.facing=Vector3.new(d.X,0,d.Z)
+    end
+    function ui.route(s)
+        local steps,cuts,goal={},{}
+        if mine.on and not s.ended then
+            goal=mine.seal and mine.seal.p or (mine.collect and mine.collect.destination) or mine.target
+            if mine.seal then
+                steps[1]=goal
+            elseif not mine.plan and not (mine.collect and mine.collect.search) then
+                local path=mine.path or {}
+                for i=#path,1,-1 do
+                    local v=path[i]
+                    steps[#steps+1]=v
+                    for _,p in ipairs(v.cuts or {}) do
+                        if not (mine.cleared and mine.cleared[key3(p.x,p.y,p.z)]) then cuts[#cuts+1]=p end
+                    end
+                end
+                if goal and not same(goal,steps[#steps]) and (mine.path or mine.action) then steps[#steps+1]=goal end
+                if mine.action and not mine.action.walk and #cuts==0 then cuts[1]=mine.action.p end
+            end
+        end
+        return steps,cuts,goal
+    end
+    local function pos(p)
+        return Vector3.new(p.x,p.y*.46,p.z)
+    end
+    -- Distant camera with narrow FOV. Project overlays with the same perspective.
+    local axis=Vector3.new(.65,1.52,1).Unit
+    local right=Vector3.new(axis.Z,0,-axis.X).Unit
+    local up=axis:Cross(right)
+    local function projection(scene,trail,steps,me,goal,zoom)
+        local origin=pos(me)
+        local x1,x2,y1,y2,d=-2,2,-2,2,2
+        local function include(p)
+            local v=pos(p)-origin
+            local x,y=v:Dot(right),v:Dot(up)
+            x1,x2=min(x1,x),max(x2,x)
+            y1,y2=min(y1,y),max(y2,y)
+            d=max(d,math.abs(v:Dot(axis)))
+        end
+        for _,list in ipairs({trail,steps}) do for _,p in ipairs(list) do include(p) end end
+        if goal then include(goal) end
+        local w,h=scene.w,scene.h
+        local mid=zoom>1 and Vector3.zero or right*((x1+x2)/2)+up*((y1+y2)/2)
+        local units=max((x2-x1+3)*h/(w-50),(y2-y1+3)*h/(h-44))
+        local distance=units*8+d+6
+        local focus=distance*h/units*zoom
+        scene.cam.FieldOfView=math.deg(2*math.atan(h/(2*focus)))
+        -- Roblox cameras clamp the angle to one degree.
+        focus=h/(2*math.tan(math.rad(scene.cam.FieldOfView)*.5))
+        scene.cam.CFrame=CFrame.lookAt(mid+axis*distance,mid)
+        local function project(v)
+            local a=v-mid
+            local scale=focus/max(.1,distance-a:Dot(axis))
+            return w/2+a:Dot(right)*scale,h/2-a:Dot(up)*scale
+        end
+        return project,origin
+    end
+    local function block(scene,v,c,h)
+        local i=scene.used+1
+        if i>225 then return end
+        scene.used=i
+        local m=scene.models[i]
+        if not m then
+            m=part(scene.v,"Voxel",Vector3.one,CFrame.new(),c)
+            scene.models[i]=m
+        end
+        m.Transparency=0
+        m.CFrame=CFrame.new(v-Vector3.new(0,.29,0))
+        m.Size=Vector3.new(.98,h,.98)
+        m.Color=c
+    end
+    local stone,wall,water,lava=hex("637585"),hex("354555"),hex("2699E3"),hex("FF6723")
+    local function terrain(scene,trail,steps,origin)
+        local last=scene.used or 0
+        scene.used=0
+        local seen={}
+        local function sample(p,dx,dz)
+            local x,y,z=p.x+dx,p.y,p.z+dz
+            local k=key3(x,y,z)
+            if seen[k] or scene.used>=225 then return end
+            seen[k]=true
+            local a=voxel(x,y,z)
+            if not a then return end
+            local below=voxel(x,y-1,z)
+            local f=api.GetFluid and api.GetFluid(x,y,z)
+            local color,h
+            if a==Build.water or f==Build.water or below==Build.water then color,h=water,.44
+            elseif a==Build.lava or f==Build.lava or below==Build.lava then color,h=lava,.44
+            elseif a~=Build.air then color,h=wall,.86
+            elseif below and below~=Build.air then color,h=stone,.32
+            else return end
+            block(scene,pos(cell(x,y,z))-origin,color,h)
+        end
+        if mine.on and client.verified and api and api.IsLoaded and api.GetBlock and api.IsPending then
+            local points={}
+            local n=#trail
+            for i=n,max(1,n-12),-1 do points[#points+1]=trail[i] end
+            for i=1,min(#steps,30) do points[#points+1]=steps[i] end
+            for _,p in ipairs(points) do sample(p,0,0) end
+            for _,p in ipairs(points) do
+                for _,d in ipairs(dirs) do sample(p,d[1],d[2]) end
+            end
+        end
+        for i=scene.used+1,last do scene.models[i].Transparency=1 end
+    end
+    local function bar(scene,x,y,w,h,angle,c,z)
+        local i=scene.n+1
+        if i>1100 then return end
+        scene.n=i
+        local f=scene.bars[i]
+        if not f then
+            f=box(scene.layer,"Segment",0,0,1,1,white)
+            f.AnchorPoint=Vector2.new(.5,.5)
+            scene.bars[i]=f
+        end
+        f.BackgroundColor3=c
+        f.Rotation=angle
+        f.ZIndex=z
+        f.Position=UDim2.fromOffset(x,y)
+        f.Size=UDim2.fromOffset(w,h)
+        f.Visible=true
+    end
+    local function clip(a,b,low,high,t,u)
+        if math.abs(b)<.00001 then
+            if a<low or a>high then return 1,0 end
+            return t,u
+        end
+        local s,e=(low-a)/b,(high-a)/b
+        return max(t,min(s,e)),min(u,max(s,e))
+    end
+    local function segment(scene,x,y,x2,y2,c,thick,dash,z)
+        local dx,dy=x2-x,y2-y
+        local len=math.sqrt(dx*dx+dy*dy)
+        if len<.1 then return end
+        local t,u=clip(x,dx,5,scene.w-5,0,1)
+        t,u=clip(y,dy,5,scene.h-5,t,u)
+        if t>=u then return end
+        local deg=math.deg(math.atan2(dy,dx))
+        local n=dash and max(1,math.ceil((u-t)*len/13)) or 1
+        for i=1,n do
+            local at=t+(u-t)*(i-.5)/n
+            bar(scene,x+dx*at,y+dy*at,max(1,len*(u-t)/n*(dash and .67 or 1)+.3),thick,deg,c,z)
+        end
+    end
+    local function marker(scene,key,caption,x,y,col)
+        local f=scene[key]
+        if not f then
+            f=label(scene.layer,"",0,0,80,24,13,white,true,true)
+            f.ZIndex=7
+            f.BackgroundTransparency=.12
+            make("UICorner",f,{CornerRadius=UDim.new(0,8)})
+            stroke(f,col,.3)
+            scene[key]=f
+        end
+        local w=max(42,(utf8.len(caption) or 8)*9+14)
+        f.Text=caption
+        f.Visible=caption~="" and x>=0 and x<=scene.w and y>=0 and y<=scene.h
+        move(f,clamp(x-w/2,2,scene.w-w-2),clamp(y-39,2,scene.h-26),w,24)
+    end
+    function ui.draw(now)
+        local full=ui.page==4
+        local scene=full and ui.full or ui.mini
+        local s=ui.session
+        local trail=s and s.trail or {}
+        local me=trail[#trail]
+        local prev=scene.n or 0
+        scene.n=0
+        local steps,cuts,goal=ui.route(s)
+        local ore=goal and ids and ids[goal.id]
+        local name=mine.seal and "Вода" or mine.collect and "Подбор" or ore and ore.title or ""
+        ui.preview.Text=name~="" and name.."   ↗" or "Открыть   ↗"
+        ui.mapTarget.Text=(s and s.simplified and "≈  " or "")..(name~="" and name or mine.status)
+        scene.hint.Visible=not me
+        scene.hint.Text=mine.on and "Ожидание координат" or "Запусти AutoMine для записи пути"
+        for _,key in ipairs({"start","here","goal"}) do if scene[key] then scene[key].Visible=false end end
+        if me then
+            local project,origin=projection(scene,trail,steps,me,goal,full and ui.zoom or 1)
+            if scene.session~=s or scene.revision~=s.revision or scene.plan~=mine.path or now>=(scene.refresh or 0) then
+                terrain(scene,trail,steps,origin)
+                scene.session,scene.revision,scene.plan,scene.refresh=s,s.revision,mine.path,now+1
+            end
+            local function xy(p) return project(pos(p)-origin) end
+            local sx,sy=xy(trail[1])
+            local px,py=xy(me)
+            local x,y=sx,sy
+            for i=2,#trail do
+                local u,v=xy(trail[i])
+                segment(scene,x,y,u,v,mint,4,false,2)
+                x,y=u,v
+            end
+            for _,q in ipairs(steps) do
+                local u,v=xy(q)
+                segment(scene,x,y,u,v,white,3,true,3)
+                x,y=u,v
+            end
+            if full and (sx-px)^2+(sy-py)^2>3600 then marker(scene,"start","Старт",sx,sy,mint) end
+            for _,cut in ipairs(cuts) do
+                local u,v=xy(cut)
+                if u>8 and v>8 and u<scene.w-8 and v<scene.h-8 then bar(scene,u,v,10,10,45,gold,4) end
+            end
+            if goal then
+                local u,v=xy(goal)
+                if u>10 and v>10 and u<scene.w-10 and v<scene.h-10 then
+                    bar(scene,u,v,15,15,45,ore and ore.color or gold,5)
+                    if full and (u-px)^2+(v-py)^2>3700 then marker(scene,"goal",name,u,v,mint) end
+                end
+            end
+            local u,v=project(s.facing or Vector3.new(0,0,-1))
+            local angle=math.atan2(v-py,u-px)
+            for _,a in ipairs({angle+2.52,angle-2.52}) do
+                local tx,ty=px+math.cos(angle)*9,py+math.sin(angle)*9
+                segment(scene,tx,ty,tx+math.cos(a)*18,ty+math.sin(a)*18,white,5,false,6)
+            end
+            if full then marker(scene,"here",s.ended and "Финиш" or "Вы",px,py,mint) end
+        else
+            for i=1,scene.used or 0 do scene.models[i].Transparency=1 end
+            scene.used=0
+        end
+        for i=scene.n+1,prev do scene.bars[i].Visible=false end
+    end
+end
+
 local function safeInput()
-    return alive and enabled and mine.on and pointer.focused and screen.Enabled and not panel.Visible
+    return alive and enabled and mine.on and pointer.focused and screen.Enabled
         and not GuiService.MenuIsOpen and not Input:GetFocusedTextBox()
         and (player:GetAttribute("OC_CameraMode") or 0)==Build.first
         and client.state and not client.state.IsMenuOpen()
@@ -1774,6 +2399,7 @@ local function performDig(a,root,hum,now,dt,tool)
         mine.action=nil
         client.dirty=true
         if current==Build.air or current==Build.water then
+            ui.broken(a)
             sale.broken(a,now)
             mine.cleared=mine.cleared or {}
             mine.cleared[key3(p.x,p.y,p.z)]=true
@@ -1797,7 +2423,7 @@ local function performDig(a,root,hum,now,dt,tool)
         return current==Build.air
     end
     if now-a.since>12 then
-        warn("[LUCID v7] За 12 с блок не изменился: "..key3(p.x,p.y,p.z).." id="..tostring(a.id))
+        warn("[LUCID v8] За 12 с блок не изменился: "..key3(p.x,p.y,p.z).." id="..tostring(a.id))
         avoidTarget(now,"Нет прогресса")
         return
     end
@@ -2163,7 +2789,7 @@ function sale.disable(reason)
     sale.note=reason
     sale.cancel()
     sale.paint()
-    sale.button.Text="Автоселл   •   "..reason.."   •   ВЫКЛ"
+    sale.note=reason
     mine.status=reason
     warn("[LUCID] Автоселл: "..reason)
     return true
@@ -2593,6 +3219,7 @@ do
         end
     end
     local function finish(job,count)
+        ui.picked(job,count)
         local reason=count>0 and ("Подобрано +"..count) or "Подбор не подтверждён"
         cancelRoute(reason)
         mine.lastPickup={text=reason,untilTime=os.clock()+2.5}
@@ -2616,6 +3243,7 @@ do
         local j=mine.collect
         if not j or j.state~=client.state or j.world~=api then cancelRoute("Данные подбора изменились") return end
         local total=inventory()
+        if total then ui.picked(j,gain(j,total)) end
         if now>=j.expires then finish(j,total and gain(j,total) or j.gained or 0) return end
         if not total then
             releaseDig() brake()
@@ -2755,7 +3383,7 @@ local function stepMine(dt)
         mine.waitApi=true
         if now-mine.started>2 and mine.reported~=why then
             mine.reported=why
-            warn("[LUCID v7] "..why.." | "..mode.." | "..tostring(issue or "OpenCraft")..
+            warn("[LUCID v8] "..why.." | "..mode.." | "..tostring(issue or "OpenCraft")..
                 " | registry="..tostring(client.verified==true)..
                 " | aim="..tostring(client.state and client.state.AimRay~=nil)..
                 " | input="..tostring(client.input~=nil))
@@ -2766,7 +3394,7 @@ local function stepMine(dt)
     end
     mine.waitApi=nil
     if not safeInput() then
-        if not pointer.focused or panel.Visible or not screen.Enabled then stopMine("Пауза") return end
+        if not pointer.focused or not screen.Enabled then stopMine("Пауза") return end
         if sale.job then stopMine("Продажа прервана") return end
         cancelRoute((player:GetAttribute("OC_CameraMode") or 0)~=Build.first and "Нужен вид от 1-го лица" or "Пауза ввода")
         return
@@ -2880,6 +3508,7 @@ local function startMine()
     mine.owner,mine.params=nil,nil
     mine.reported=nil
     mine.started=os.clock()
+    ui.begin(mine.started)
     mine.nextWater,mine.retryWater=0,0
     sale.begin()
     mine.nextPlan=0
@@ -2984,6 +3613,7 @@ listen(Run.Heartbeat,function(dt)
         perf.dt+=.07*(dt-perf.dt)
         perf.slow=perf.dt>(perf.slow and 1/44 or 1/36)
     end
+    ui.tick(os.clock(),dt)
     if not enabled then return end
     local ok,err=pcall(frameUpdate)
     if not ok then
