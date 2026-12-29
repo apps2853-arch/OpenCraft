@@ -1,5 +1,5 @@
--- LUCID X-Ray v10 | client Luau | OpenCraft
--- Base: LUCID_XRay_v8.lua SHA-256 5e9d8359230a0626382bf9db59e912b9fe0b2ec2f209698c5b88d0b2d6156efc
+-- LUCID X-Ray v11 | client Luau | OpenCraft | stable URL v10
+-- Base: LUCID_XRay_v10.lua SHA-256 3606dc7c3cc260d84898332eebbd2ef95b991445504e5a4bb5d0772550b09805
 -- Dump_82093421323837 (2).zip, SHA-256 301fabd09602d3ed9b3ee54fe01071ef478397139d8c716b3f0085d01f207df8
 -- Constants.GAME_VERSION identifies the game version, not Roblox PlaceVersion.
 -- Mining uses controls.InputState. Optional sale uses the normal SMP command handler.
@@ -440,136 +440,118 @@ local sale={on=false,nextCheck=0,note=""}
 local mine={on=false,status="Выключен",avoid={},nextPlan=0}
 local ui={page=1,goal=512,zoom=1,follow=false}
 local pointer={focused=true,step=screenName.."_Mouse_"..tostring(os.clock())}
--- Path cells are stored in reverse order. Project to full viewport pixels after the camera update.
+-- AutoBase. The entering face is fixed once, one voxel beyond the player.
+-- X and Z always refer to world axes, Y starts at foot level and grows up.
+local base={size={5,3,7},maxSize={48,6,48},note="Готов к запуску",done=0,total=0}
+function base.bounds(p,look,size)
+    if not look or not (look.X^2+look.Z^2>.0001) then return nil end
+    for i,cap in ipairs(base.maxSize) do
+        local n=size[i]
+        if type(n)~="number" or n%1~=0 or n<1 or n>cap then return nil end
+    end
+    local x,y,z=table.unpack(size)
+    local x0,z0=p.x-floor((x-1)/2),p.z-floor((z-1)/2)
+    if math.abs(look.X)>math.abs(look.Z) then
+        x0=p.x+(look.X>0 and 1 or -x)
+    else
+        z0=p.z+(look.Z>0 and 1 or -z)
+    end
+    return {entry=p,x=x0,y=p.y,z=z0,x1=x0+x-1,y1=p.y+y-1,z1=z0+z-1,total=x*y*z}
+end
+function base.inside(j,x,y,z)
+    return x>=j.x and x<=j.x1 and y>=j.y and y<=j.y1 and z>=j.z and z<=j.z1
+end
+function base.allowed(j,p)
+    return p and p.y==j.y and (same(j.entry,p) or base.inside(j,p.x,p.y,p.z))
+end
+function base.dim(i,n)
+    if base.job or type(n)~="number" or n%1~=0 or n<1 or n>base.maxSize[i] then return false end
+    if base.size[i]~=n then
+        base.size[i]=n
+        base.done,base.total=0,0
+        base.note="Готов к запуску"
+    end
+    return true
+end
+-- Voxel centres are world positions. Roblox projects the adornments for each
+-- camera, including the phone's safe area, without a second 2D coordinate space.
 do
-    local layer,used,frames=nil,0,{}
-    local green,amber,blue,ink=Color3.fromHex("64FFA7"),Color3.fromHex("FFB747"),Color3.fromHex("399FFF"),Color3.fromHex("071624")
-    local camera,w,h
-    local lastView={}
-    local function bar(x,y,len,thick,angle,color,z)
-        used+=1
-        local f=frames[used]
-        if not f then
-            f=make("Frame",layer,{Name="Segment",BorderSizePixel=0,AnchorPoint=Vector2.new(.5,.5),Active=false})
-            frames[used]=f
-        end
-        f.BackgroundColor3=color
-        f.Position=UDim2.fromOffset(x,y)
-        f.Size=UDim2.fromOffset(len,thick)
-        f.Rotation=angle
-        f.ZIndex=z
-        f.Visible=true
-    end
-    local function interval(x,dx,limit,lo,hi)
-        if math.abs(dx)<1e-6 then
-            if x<0 or x>limit then return 1,0 end
-            return lo,hi
-        end
-        local u,v=-x/dx,(limit-x)/dx
-        return max(lo,min(u,v)),min(hi,max(u,v))
-    end
-    local function line(x,y,u,v,color,width,border)
-        local dx,dy=u-x,v-y
-        local lo,hi=interval(x,dx,w,0,1)
-        lo,hi=interval(y,dy,h,lo,hi)
-        if lo>=hi then return end
-        local mid=(lo+hi)*.5
-        local length=math.sqrt(dx*dx+dy*dy)*(hi-lo)
-        if not (length>.5 and length<=w+h+1) then return end
-        local angle=math.deg(math.atan2(dy,dx))
-        x,y=x+dx*mid,y+dy*mid
-        if border then bar(x,y,length+4,width+4,angle,ink,2) end
-        bar(x,y,length+1,width,angle,color,border and 3 or 1)
-    end
-    local function segment(a,b,p,q,color,width,border)
-        local near=.05
-        if p.Z<near and q.Z<near then return end
-        if p.Z<near then
-            p=camera:WorldToViewportPoint(a+(b-a)*((near-p.Z)/(q.Z-p.Z)))
-        elseif q.Z<near then
-            q=camera:WorldToViewportPoint(b+(a-b)*((near-q.Z)/(p.Z-q.Z)))
-        end
-        line(p.X,p.Y,q.X,q.Y,color,width,border)
-    end
-    -- Draw a line to the destination; never draw a marker or a block outline.
-    local function guide(pos,color)
-        local q=camera:WorldToViewportPoint(pos)
-        local x,y=q.X,q.Y
-        if q.Z<.05 or x<8 or x>w-8 or y<8 or y>h-8 then
-            local v=camera.CFrame:PointToObjectSpace(pos)
-            local dx,dy=v.X,-v.Y
-            if math.abs(dx)+math.abs(dy)<.001 then dy=1 end
-            local scale=min((w*.5-8)/max(.0001,math.abs(dx)),(h*.5-8)/max(.0001,math.abs(dy)))
-            x,y=w*.5+dx*scale,h*.5+dy*scale
-        end
-        line(w*.5,h*.84,x,y,color,4,true)
+    local pivot,origin
+    local pieces,seen={},{}
+    local red=Color3.fromHex("FF393F")
+    local bright=Color3.fromHex("FF6862")
+    local blue=Color3.fromHex("57ADFF")
+    local full=Vector3.new(.96,.96,.96)*B
+    local tile=Vector3.new(.92,.045,.92)*B
+    local used,refresh=0,0
+    local function clear()
+        if pivot then pivot:Destroy() end
+        pivot,origin=nil,nil
+        table.clear(pieces)
+        table.clear(seen)
+        used,refresh=0,0
     end
     function mine.hidePath(destroy)
-        if lastView.camera then table.clear(lastView) end
-        if layer then
-            if destroy then
-                layer:Destroy()
-                layer,frames,used=nil,{},0
-            else layer.Enabled=false end
+        if destroy or not mine.on then clear() return end
+        for i=1,used do pieces[i].Visible=false end
+        used,refresh=0,0
+    end
+    local function mark(p,kind)
+        if not p or used>=160 then return end
+        local k=key3(p.x,p.y,p.z)
+        if seen[k] then return end
+        if kind=="Cut" and mine.cleared and mine.cleared[k] then return end
+        local pos=center(p)
+        if kind=="Step" then pos-=Vector3.new(0,.48*B,0) end
+        if not pivot then
+            origin=pos
+            pivot=make("Part",workspace,{Name="LucidRouteBlocks",Anchored=true,CanCollide=false,
+                CanTouch=false,CanQuery=false,CastShadow=false,Transparency=1,Size=Vector3.one,CFrame=CFrame.new(origin)})
         end
+        seen[k]=true
+        used+=1
+        local f=pieces[used]
+        if not f then
+            f=make("BoxHandleAdornment",pivot,{Adornee=pivot,AlwaysOnTop=true,Visible=false})
+            pieces[used]=f
+        end
+        f.Name=kind
+        f.Size=kind=="Step" and tile or full
+        f.CFrame=CFrame.new(pos-origin)
+        f.Color3=kind=="Seal" and blue or kind=="Dig" and bright or red
+        f.ZIndex=kind=="Dig" and 6 or kind=="Step" and 3 or 4
+        f.Transparency=kind=="Dig" and .32 or kind=="Step" and .42 or .61
+        f.Visible=true
     end
     function mine.updatePath()
-        camera=workspace.CurrentCamera
-        local seal=mine.seal and mine.seal.p
-        local t=(mine.collect and mine.collect.destination) or mine.target
-        if not mine.on or not screen.Enabled or not camera or (not seal and not t) then mine.hidePath() return end
-        w,h=camera.ViewportSize.X,camera.ViewportSize.Y
-        if w<64 or h<64 then mine.hidePath() return end
-        if not layer or not layer.Parent then
-            mine.hidePath(true)
-            layer=make("ScreenGui",guiRoot,{Name="LucidRoute",ResetOnSpawn=false,DisplayOrder=309,
-                IgnoreGuiInset=true,ZIndexBehavior=Enum.ZIndexBehavior.Sibling})
-            pcall(function() layer.ScreenInsets=Enum.ScreenInsets.None layer.ClipToDeviceSafeArea=false end)
-        end
-        local n=mine.path and #mine.path or 0
-        local v=lastView
-        if layer.Enabled and v.camera==camera and v.cf==camera.CFrame and v.fov==camera.FieldOfView
-            and v.w==w and v.h==h and v.goal==t and v.seal==seal and v.action==mine.action and v.plan==mine.plan
-            and v.path==mine.path and v.n==n and v.revision==mine.pathRevision and v.slow==perf.slow then return end
-        v.camera,v.cf,v.fov,v.w,v.h=camera,camera.CFrame,camera.FieldOfView,w,h
-        v.goal,v.seal,v.action,v.plan=t,seal,mine.action,mine.plan
-        v.path,v.n,v.revision,v.slow=mine.path,n,mine.pathRevision,perf.slow
-        layer.Enabled=true
+        if not mine.on or not screen.Enabled then mine.hidePath() return end
+        local now=os.clock()
+        if now<refresh then return end
+        refresh=now+(perf.slow and .12 or .06)
+        if pivot and not pivot.Parent then clear() end
+        local a,path=mine.action,mine.path
+        local goal=(mine.collect and mine.collect.destination) or mine.target
+        local first=a and a.p or (path and path[#path]) or goal
+        if origin and first and (center(first)-origin).Magnitude>B*64 then clear() end
         local before=used
         used=0
-        if seal then
-            guide(center(seal),blue)
-        else
-            local path=mine.path
-            local action=mine.action
-            local nextCell=path and path[n]
-            local nextCut=action and not action.walk and action.p
-            if not action and nextCell then
-                for _,cut in ipairs(nextCell.cuts) do
-                    if not (mine.cleared and mine.cleared[key3(cut.x,cut.y,cut.z)]) then
-                        nextCut=cut
-                        break
-                    end
+        table.clear(seen)
+        if mine.seal then
+            mark(mine.seal.p,"Seal")
+        elseif not mine.plan and not (mine.collect and mine.collect.search) then
+            if a and not a.walk and not a.landing then mark(a.p,"Dig") end
+            if goal and not mine.collect then mark(goal,"Cut") end
+            if path then
+                for i=#path,max(1,#path-159),-1 do
+                    local step=path[i]
+                    for _,cut in ipairs(step.cuts or {}) do mark(cut,"Cut") end
+                    mark(step,"Step")
+                    if used>=160 then break end
                 end
             end
-            -- Only the next action gets a guide from the bottom of the screen.
-            local nextPoint=nextCut or (action and action.p) or nextCell or t
-            local isMining=nextCut or (n==0 and not mine.collect and not mine.plan)
-            local directionColor=isMining and amber or green
-            guide(center(nextPoint),directionColor)
-            local last,projection
-            for i=n,1,-1 do
-                local pos=center(path[i])
-                local q=camera:WorldToViewportPoint(pos)
-                if last then segment(last,pos,projection,q,green,5,true) end
-                last,projection=pos,q
-            end
-            if last then
-                local pos=center(t)
-                segment(last,pos,projection,camera:WorldToViewportPoint(pos),green,4,true)
-            end
+            if a and a.walk then mark(a.p,"Step") end
         end
-        for i=used+1,before do frames[i].Visible=false end
+        for i=used+1,before do pieces[i].Visible=false end
     end
 end
 
@@ -696,6 +678,7 @@ local function brake()
     end
 end
 local function cancelRoute(reason)
+    if base.job then base.job.search=nil end
     if mine.seal and mine.stopSeal then mine.stopSeal() end
     releaseDig()
     brake()
@@ -706,6 +689,11 @@ local function cancelRoute(reason)
     mine.status=reason or "Ожидание"
 end
 local function stopMine(reason)
+    if base.job then
+        base.job=nil
+        base.note=reason or "Остановлено"
+        base.notice=os.clock()+4
+    end
     if mine.on and ui.session then ui.session.ended=os.clock() end
     if sale.cancel then sale.cancel() end
     sale.book=nil
@@ -1850,7 +1838,7 @@ local function initUI()
     pages.ClipsDescendants=true
     pages.ElasticBehavior=Enum.ElasticBehavior.Never
     local children,tabs,lights={},{},{}
-    for i,name in ipairs({"Ores","AutoMine","Settings","Route","AutoSellPage"}) do children[i]=box(pages,name,0,0,1051,518) end
+    for i,name in ipairs({"Ores","AutoMine","Settings","Route","AutoSellPage","AutoBase"}) do children[i]=box(pages,name,0,0,1051,518) end
     local orePage,minePage,settings,detail,sellPage=table.unpack(children)
     local footLine=box(panel,"Rule",20,656,1051,1,rule)
     footer=label(panel,"",20,657,870,44,15,muted)
@@ -1904,8 +1892,8 @@ local function initUI()
         if value then ui.nextMap=0 end
         syncMouse()
     end
-    local tabOrder={1,2,5,3}
-    local captions={"X-Ray","AutoMine","Настройки","Маршрут","AutoSell"}
+    local tabOrder={1,2,6,5,3}
+    local captions={"X-Ray","AutoMine","Настройки","Маршрут","AutoSell","AutoBase"}
     local function setTab(n)
         cancelBind()
         overlay.Visible=false
@@ -1921,7 +1909,7 @@ local function initUI()
         for i,page in ipairs(children) do
             page.Visible=n==i
             if tabs[i] then
-                local active=i==(n==4 and 2 or n)
+                local active=i==(n==4 and (ui.baseRoute and 6 or 2) or n)
                 tint(tabs[i].caption,active and white or hex("CACACD"))
                 lights[i].Visible=active
             end
@@ -1930,7 +1918,7 @@ local function initUI()
         if layout then layout() end
         if mine.paint then mine.paint() end
     end
-    openRoute=function() setTab(4) setOpen(true) end
+    openRoute=function() ui.baseRoute=base.job~=nil or (not mine.on and ui.page==6) setTab(4) setOpen(true) end
     local function navIcon(b,i)
         local c=hex("CCCCCF")
         if i==1 then
@@ -1941,6 +1929,12 @@ local function initUI()
             line(b,13,30,30,13,c,3)
             line(b,17,10,27,13,c,3)
             line(b,27,13,32,22,c,3)
+        elseif i==6 then
+            line(b,11,19,22,10,c,2)
+            line(b,22,10,33,19,c,2)
+            line(b,14,17,14,29,c,2)
+            line(b,30,17,30,29,c,2)
+            line(b,14,29,30,29,c,2)
         elseif i==5 then
             for j=0,2 do stroke(box(b,"Coin",12,11+5*j,19,8,nil,5),c,0).Thickness=2 end
         else
@@ -1954,11 +1948,11 @@ local function initUI()
     for _,i in ipairs(tabOrder) do
         local b=button(dock,"Nav"..i,"",0,0,156,76,function() setTab(i) end)
         local glyph=box(b,"Caption",0,18,150,40)
-        local caption=sprite(glyph,"Tab"..i,0,5)
+        local caption=i~=6 and sprite(glyph,"Tab"..i,0,5)
         if caption then glyph.Size=UDim2.fromOffset(caption.Size.X.Offset,40)
         else
             navIcon(glyph,i)
-            local wid=({105,129,148,0,124})[i]
+            local wid=({105,129,148,0,124,134})[i]
             glyph.Size=UDim2.fromOffset(wid,40)
             caption=label(glyph,captions[i],44,0,wid-44,40,18)
             caption.Font=Enum.Font.Arial
@@ -1970,7 +1964,7 @@ local function initUI()
     end
     local exit=button(panel,"Unload","Выгрузить",927,655,144,44,close,nil,15)
     exit.TextColor3=muted
-    local back=button(header,"Back","‹",0,4,50,59,function() setTab(2) end,nil,32)
+    local back=button(header,"Back","‹",0,4,50,59,function() setTab(ui.baseRoute and 6 or 2) end,nil,32)
     pointer.modal=button(panel,"Minimize",skin and "" or "×",1030,12,54,52,function() setOpen(false) end,nil,26)
     sprite(pointer.modal,"Cross",15,13)
     toggleEnabled=function()
@@ -2162,9 +2156,9 @@ local function initUI()
     ui.mini=scene(preview,6,49,423,178)
     ui.full=scene(mapCard,5,53,642,323)
     button(preview,"Expand","",0,0,435,234,openRoute)
-    line(mapCard,19,406,46,406,accent,4)
+    for i=0,2 do box(mapCard,"Past",18+i*10,403,6,6,accent,1) end
     label(mapCard,"Пройдено",53,384,100,44,15)
-    for i=0,2 do line(mapCard,157+i*10,406,163+i*10,406,hex("70D8FF"),3) end
+    for i=0,2 do box(mapCard,"Next",157+i*10,403,6,6,hex("FF393F"),1) end
     label(mapCard,"Впереди",195,384,94,44,15)
     local function zoom(delta)
         ui.zoom=clamp(ui.zoom+delta,1,5)
@@ -2189,16 +2183,17 @@ local function initUI()
     local gainLabel,gainTitle=metric(133,"Подобрано с целей",accent)
     local blocksLabel=metric(210,"Вскопано блоков",white)
     local oreLabel=label(stats,"",20,280,252,28,14,muted)
-    label(stats,"Цель",20,311,60,44,16,white,false,true)
+    local goalTitle=label(stats,"Цель",20,311,60,44,16,white,false,true)
 
     local function adjust(n) ui.goal=clamp(ui.goal+n,1,999999) mine.paint() end
-    button(stats,"Less","−",78,311,44,44,function() adjust(-1) end,shade,21)
-    button(stats,"More","+",217,311,46,44,function() adjust(1) end,shade,21)
+    local lessGoal=button(stats,"Less","−",78,311,44,44,function() adjust(-1) end,shade,21)
+    local moreGoal=button(stats,"More","+",217,311,46,44,function() adjust(1) end,shade,21)
     local target=rect("TextBox",stats,"Goal",123,311,92,44)
     textStyle(target,"512",18,accent,true,true)
     target.ClearTextOnFocus=true
 
     listen(target.FocusLost,function()
+        if ui.session and ui.session.volume then return end
         local n=tonumber(target.Text)
         if n and n%1==0 and n>=1 and n<=999999 then ui.goal=n end
         target.Text=tostring(ui.goal)
@@ -2208,10 +2203,69 @@ local function initUI()
     local filled=box(progress,"Fill",0,0,0,13,accent,7)
     local ratio=label(stats,"",20,393,173,39,16)
     local percent=label(stats,"",198,393,75,39,16,accent,true,true)
+    local basePanel=pane(children[6],"Dimensions",1,1,503,442)
+    local baseInfo=pane(children[6],"Excavation",518,1,435,442)
+    do
+        label(basePanel,"Размеры в блоках",20,0,456,62,22,white,false,true)
+        local fields={}
+        local function set(i,n)
+            base.dim(i,n)
+            fields[i].Text=tostring(base.size[i])
+            if base.paint then base.paint() end
+        end
+        for i,k in ipairs({"X","Y","Z"}) do
+            local y=70+(i-1)*90
+            box(basePanel,"Divider",20,y,463,1,rule)
+            label(basePanel,k.."   "..({"Ширина","Высота","Длина"})[i],20,y+8,218,40,19)
+            label(basePanel,"1 – "..base.maxSize[i],20,y+45,218,31,15,muted)
+            button(basePanel,"Less"..k,"−",241,y+17,58,56,function() set(i,base.size[i]-1) end,shade,25)
+            local f=rect("TextBox",basePanel,"Size"..k,305,y+17,113,56,glass,7)
+            textStyle(f,tostring(base.size[i]),21,white,true,true)
+            fields[i]=f
+            f.ClearTextOnFocus=true
+            listen(f.FocusLost,function() set(i,tonumber(f.Text)) end)
+            button(basePanel,"More"..k,"+",425,y+17,58,56,function() set(i,base.size[i]+1) end,shade,25)
+        end
+        local volume=label(basePanel,"",20,349,460,69,18,muted)
+        label(baseInfo,"Раскопка",20,0,390,62,22,white,false,true)
+        for i,str in ipairs({"Встань перед стеной с киркой.","Начало — перед тобой, по центру.","X и Z по осям мира, Y от ног вверх.","Пол остаётся на месте."}) do
+            label(baseInfo,str,20,61+(i-1)*28,392,28,17,muted)
+        end
+        local amount=label(baseInfo,"",20,189,390,47,22,white,false,true)
+        local track=box(baseInfo,"Progress",20,248,395,10,shade,5)
+        local fill=box(track,"Fill",0,0,0,10,white,5)
+        local status=label(baseInfo,"",20,269,394,67,17,muted)
+        status.TextWrapped=true
+        local start=button(header,"BaseToggle","",0,9,218,50,function()
+            local ok,err=pcall(base.start)
+            if not ok then
+                if base.job then stopMine("Ошибка запуска") end
+                base.note="Ошибка запуска"
+                warn("[LUCID AutoBase] "..tostring(err))
+            end
+            base.paint()
+        end,white,17)
+        base.button=start
+        button(baseInfo,"BaseRoute","Маршрут",20,358,395,60,openRoute,shade,17)
+        function base.paint()
+            start.Visible=ui.page==6 or (ui.page==4 and ui.baseRoute==true)
+            start.Text=mine.on and (base.job and "Стоп   [H]" or "Стоп AutoMine") or "Запустить"
+            start.BackgroundColor3=mine.on and hex("853540") or white
+            start.TextColor3=mine.on and white or glass
+            for _,f in ipairs(fields) do f.TextEditable=not base.job end
+            local d=base.size
+            local total=d[1]*d[2]*d[3]
+            volume.Text=table.concat(d," × ").."   •   "..total.." блоков"
+            amount.Text="Свободно   "..base.done.." / "..total
+            fill.Size=UDim2.fromScale(clamp(base.done/total,0,1),1)
+            status.Text=base.job and mine.status or base.note
+        end
+    end
     function mine.paint()
+        base.paint()
         local m=mine.on
         local n=ui.page
-        mineButton.Visible=n==2 or n==4
+        mineButton.Visible=n==2 or (n==4 and not ui.baseRoute)
         mineButton.Text=m and "Стоп   [H]" or "Запустить"
         mineButton.BackgroundColor3=m and hex("853540") or accent
         mineButton.TextColor3=m and white or glass
@@ -2221,6 +2275,13 @@ local function initUI()
         local pickup=mine.lastPickup
         sale.line.Text=(sale.on or sale.failed) and sale.note or (pickup and os.clock()<pickup.untilTime and pickup.text or "")
         sale.line.Visible=m and not panel.Visible and sale.line.Text~=""
+        if base.job then
+            sale.line.Text="AutoBase  •  "..base.done.." / "..base.total
+            sale.line.Visible=not panel.Visible
+        elseif not m and base.notice and os.clock()<base.notice then
+            sale.line.Text="AutoBase  •  "..base.note
+            sale.line.Visible=not panel.Visible
+        end
         sale.paint()
         count.Text=count.Visible and mine.status or ""
         if not count.Visible and (n==2 or n==4) then footer.Text=mine.status end
@@ -2232,10 +2293,21 @@ local function initUI()
         gainTitle.Text=s and s.items>0 and s.items==s.diamonds and "Подобрано алмазов" or "Подобрано с целей"
         blocksLabel.Text=tostring(blocks)
         oreLabel.Text="Из них руды  •  "..(s and s.ores or 0)
-        if not target:IsFocused() then target.Text=tostring(ui.goal) end
-        local k=min(1,blocks/ui.goal)
+        local volume=s and s.volume
+        local done=volume and s.empty or blocks
+        local goal=volume or ui.goal
+        if volume then
+            gainLabel.Text=tostring(done)
+            gainTitle.Text="Свободно ячеек"
+        end
+        goalTitle.Text=volume and "Объём" or "Цель"
+        lessGoal.Visible=not volume
+        moreGoal.Visible=not volume
+        target.TextEditable=not volume
+        if not target:IsFocused() then target.Text=tostring(goal) end
+        local k=min(1,done/goal)
         filled.Size=UDim2.fromScale(k,1)
-        ratio.Text=blocks.." / "..ui.goal
+        ratio.Text=done.." / "..goal
         percent.Text=floor(100*k).."%"
     end
     local sliders={}
@@ -2331,7 +2403,7 @@ local function initUI()
     label(keyboard,"Клавиши",20,0,300,58,22,white,false,true)
     for i,k in ipairs({"menu","power","stop"}) do
         local y=60+(i-1)*55
-        label(keyboard,({"Меню","Подсветка","Стоп AutoMine"})[i],20,y,220,47,17)
+        label(keyboard,({"Меню","Подсветка","Стоп добычи"})[i],20,y,220,47,17)
         if i==3 then label(keyboard,"H",242,y,173,47,17,muted,true,true)
         else
             bindingButtons[k]=button(keyboard,"Bind"..k,"",242,y,173,47,function()
@@ -2393,24 +2465,25 @@ local function initUI()
         local inner=w-40
         local navY=narrow and 70 or 0
         local navH=narrow and 60 or 76
-        local base=navY+navH+5
-        move(dock,narrow and 12 or 97,navY,narrow and 536 or 700,navH)
-        local starts=narrow and {0,108,253,385,536} or {0,157,333,503,700}
+        local headerY=navY+navH+5
+        move(dock,narrow and 12 or 97,navY,narrow and 536 or 778,navH)
+        local starts=narrow and {0,92,200,312,417,536} or {0,130,288,451,604,778}
         for j,i in ipairs(tabOrder) do
             local tab=tabs[i]
             local tw=starts[j+1]-starts[j]
-            if not narrow then tab.glyph.Position=UDim2.fromOffset(({79,89,87,92})[j],38) else tab.glyph.Position=UDim2.fromScale(.5,.5) end
+            tab.glyph.Position=UDim2.fromOffset(floor(tw/2),navH/2)
             move(tab.obj,starts[j],0,tw,navH)
             move(tab.divider,0,(navH-28)/2,1,28)
             tab.divider.Visible=j~=1 or not narrow
             move(lights[i],narrow and 9 or 26,navH-14,tw-(narrow and 18 or 40),3)
             if not groups[tab.glyph] then groups[tab.glyph]=make("UIScale",tab.glyph,{Scale=1}) end
-            groups[tab.glyph].Scale=narrow and .89 or 1
+            groups[tab.glyph].Scale=narrow and .75 or 1
         end
         move(head,0,0,narrow and 185 or 97,76)
-        move(searchBox,narrow and 248 or 799,16,223,44)
+        move(searchBox,narrow and 248 or 880,16,narrow and 223 or 142,44)
+        move(search,51,0,narrow and 160 or 86,44)
         move(pointer.modal,w-61,12,54,52)
-        move(header,20,base,inner,69)
+        move(header,20,headerY,inner,69)
         move(power,0,0,inner,69)
         move(power:FindFirstChild("Track"),inner-66,21,47,26)
         move(powerHit,0,0,inner,69)
@@ -2418,7 +2491,8 @@ local function initUI()
         move(title,back.Visible and 56 or 20,0,narrow and 236 or 275,69)
         count.Visible=not narrow and (ui.page==2 or ui.page==4)
         move(mineButton,inner-235,9,218,50)
-        local start=base+88
+        move(base.button,inner-235,9,218,50)
+        local start=headerY+88
         local filter=ui.page==1
         footLine.Visible=not filter
         footer.Visible=not filter
@@ -2443,12 +2517,12 @@ local function initUI()
         for i,slider in ipairs(sliders) do
             move(slider.card,narrow and 1 or 1+(i-1)*533,after+(narrow and (i-1)*106 or 0),517,95)
         end
-        local heights=narrow and {after+202,995,995,817,1000} or {after+96,487,487,487,487}
+        local heights=narrow and {after+202,995,995,817,1000,1000} or {after+96,487,487,487,487,487}
         pages.CanvasSize=UDim2.fromOffset(0,heights[ui.page])
         pages.ScrollBarThickness=heights[ui.page]>pages.Size.Y.Offset and 3 or 0
         for i,c in ipairs(children) do c.Size=UDim2.fromOffset(inner,heights[i]) end
-        for _,f in ipairs({picker,view,sellStats}) do fit(f,1,1,narrow and 1.02 or 1.09) end
-        for _,f in ipairs({preview,keyboard,sellTerms}) do fit(f,narrow and 1 or 568,narrow and 466 or 1,narrow and 1.18 or 1.1) end
+        for _,f in ipairs({picker,view,sellStats,basePanel}) do fit(f,1,1,narrow and 1.02 or 1.09) end
+        for _,f in ipairs({preview,keyboard,sellTerms,baseInfo}) do fit(f,narrow and 1 or 568,narrow and 466 or 1,narrow and 1.18 or 1.1) end
         for _,f in ipairs({auto,graphics}) do fit(f,narrow and 1 or 568,narrow and 753 or 269,narrow and 1.18 or 1.1) end
         fit(mapCard,1,1,narrow and .79 or 1.09)
         fit(stats,narrow and 1 or 734,narrow and 364 or 1,narrow and 1 or 1.09)
@@ -2531,6 +2605,7 @@ local function initUI()
     end)
     local frames,elapsed,lastNet=0,0,-10
     function ui.tick(now,dt)
+        if base.notice and now>=base.notice then base.notice=nil mine.paint() end
         frames+=1
         elapsed+=dt
         if elapsed>=.6 then
@@ -2599,6 +2674,8 @@ local function useApi(a,map)
     if a.BlockChanged and type(a.BlockChanged.Connect)=="function" then
         changed=a.BlockChanged:Connect(function(x,y,z)
             if not enabled or type(x)~="number" or type(y)~="number" or type(z)~="number" then return end
+            local j=base.job
+            if j and base.inside(j,x,y,z) then j.revision+=1 end
             local job=cache[sliceKey(floor(x/S),floor(y/S),floor(z/S))]
             if job then
                 job.stamp=-1
@@ -2872,13 +2949,15 @@ local function readLive(x,y,z)
     local falling=k=="gravel" or k=="sand" or k=="red_sand" or string.find(k,"concrete_powder",1,true)
         or string.find(k,"anvil",1,true)
     local full=not danger and not falling and reg.IsFullCube(id)
-    local dig=full and (Build.terrain[k] or (ids[id] and ids[id].mine)) and reg.Breakable(id,false)
+    local dig=full and (Build.terrain[k] or (ids[id] and (base.job~=nil or ids[id].mine))) and reg.Breakable(id,false)
+    if base.job and not base.inside(base.job,x,y,z) then dig=false end
     return {id=id,danger=danger,falling=falling,floor=full,dig=dig}
 end
 local function liveTarget(t)
     return t and ids[t.id] and ids[t.id].mine and voxel(t.x,t.y,t.z)==t.id
 end
 local function avoidTarget(now,reason)
+    if base.job then stopMine(reason) return end
     local t=mine.target
     if t then mine.avoid[key3(t.x,t.y,t.z)]=now+2.5 end
     mine.lastReject=reason
@@ -3200,7 +3279,7 @@ do
         scene.n=0
         local steps,cuts,goal=ui.route(s)
         local ore=goal and ids and ids[goal.id]
-        local name=mine.seal and "Вода" or mine.collect and "Подбор" or ore and ore.title or ""
+        local name=base.job and "AutoBase" or mine.seal and "Вода" or mine.collect and "Подбор" or ore and ore.title or ""
         ui.preview.Text=name~="" and name.."   ↗" or "Открыть   ↗"
         ui.mapTarget.Text=(s and s.simplified and "≈  " or "")..(name~="" and name or mine.status)
         scene.hint.Visible=not me
@@ -3215,26 +3294,21 @@ do
             local function xy(p) return project(pos(p)-origin) end
             local sx,sy=xy(trail[1])
             local px,py=xy(me)
-            local x,y=sx,sy
-            for i=2,#trail do
-                local u,v=xy(trail[i])
-                segment(scene,x,y,u,v,accent,4,false,2)
-                x,y=u,v
+            local function square(p,size,color,z)
+                local u,v=xy(p)
+                if u>4 and v>4 and u<scene.w-4 and v<scene.h-4 then bar(scene,u,v,size,size,0,color,z) end
             end
-            for _,q in ipairs(steps) do
-                local u,v=xy(q)
-                segment(scene,x,y,u,v,hex("70D8FF"),3,true,3)
-                x,y=u,v
-            end
+            for _,q in ipairs(trail) do square(q,4,accent,2) end
+            for _,q in ipairs(steps) do square(q,7,hex("FF393F"),3) end
             if full and (sx-px)^2+(sy-py)^2>3600 then marker(scene,"start","Старт",sx,sy,accent) end
             for _,cut in ipairs(cuts) do
                 local u,v=xy(cut)
-                if u>8 and v>8 and u<scene.w-8 and v<scene.h-8 then bar(scene,u,v,10,10,45,gold,4) end
+                if u>8 and v>8 and u<scene.w-8 and v<scene.h-8 then bar(scene,u,v,10,10,0,hex("FF6862"),4) end
             end
             if goal then
                 local u,v=xy(goal)
                 if u>10 and v>10 and u<scene.w-10 and v<scene.h-10 then
-                    bar(scene,u,v,15,15,45,ore and ore.color or gold,5)
+                    bar(scene,u,v,15,15,0,ore and ore.color or gold,5)
                     if full and (u-px)^2+(v-py)^2>3700 then marker(scene,"goal",name,u,v,accent) end
                 end
             end
@@ -3375,7 +3449,7 @@ local function performDig(a,root,hum,now,dt,tool)
         return current==Build.air
     end
     if now-a.since>12 then
-        warn("[LUCID v10] За 12 с блок не изменился: "..key3(p.x,p.y,p.z).." id="..tostring(a.id))
+        warn("[LUCID v11] За 12 с блок не изменился: "..key3(p.x,p.y,p.z).." id="..tostring(a.id))
         avoidTarget(now,"Нет прогресса")
         return
     end
@@ -3427,11 +3501,13 @@ local function performDig(a,root,hum,now,dt,tool)
     mine.status=ids[a.id] and "Добыча" or "Проход"
     if not mine.down then
         if input.PrimaryDown then stopMine("Ручной ввод") return end
-        sale.observe(now,true)
-        local track=not a.collect and same(a.p,mine.target)
-        a.focus=track==true
-        sale.arm(a,tool,track)
-        if track and not a.pickup then mine.capturePickup(a) end
+        if not a.excavate then
+            sale.observe(now,true)
+            local track=not a.collect and same(a.p,mine.target)
+            a.focus=track==true
+            sale.arm(a,tool,track)
+            if track and not a.pickup then mine.capturePickup(a) end
+        end
         if a.drop then a.startY=root.Position.Y end
         a.held=true
         mine.input=input
@@ -3453,7 +3529,7 @@ local function performWalk(a,root,hum,now)
         a.closest,a.progress=distance,now
     end
     if now-a.since>2.6 or distance>1.8 or now-a.progress>.85 then
-        if distance<=1.8 and same(where(root),a.from) and not mine.blocked then
+        if not a.excavate and distance<=1.8 and same(where(root),a.from) and not mine.blocked then
             mine.blocked={p=p,from=a.from,untilTime=now+2}
             brake()
             mine.action,mine.path=nil,nil
@@ -3511,9 +3587,12 @@ local function performWalk(a,root,hum,now)
     hum:Move(dir.Unit*(straight and 1 or clamp(distance*2.7,.34,1)),false)
     local eye,look=client.state.AimRay()
     if eye and look then
-        local nextCut=ahead and ahead.cuts[1]
-        local aim=nextCut or ahead or mine.target
-        turnTo(eye,look,aim,min(.04,perf.dt))
+        -- Align with the current grid edge. Do not pan to the next turn or
+        -- the distant ore until the walk ends. Digging has its own live ray.
+        local heading=Vector3.new(p.x-a.from.x,0,p.z-a.from.z)
+        if heading.Magnitude>.01 then
+            turnTo(eye,look,p,min(.04,perf.dt),eye+heading*B)
+        end
     end
 end
 -- InventoryOps.Apply/Click accepts split(count), click, swap, select_hotbar.
@@ -4178,6 +4257,13 @@ do
         mine.nextPlan,mine.nextAim=os.clock(),os.clock()
     end
     function mine.validDestination(a)
+        if a.excavate then
+            local j,t=base.job,mine.target
+            if not base.valid(j) or not t or not base.inside(j,t.x,t.y,t.z)
+                or voxel(t.x,t.y,t.z)~=t.id or not base.allowed(j,a.from) then return false end
+            if a.walk then return base.allowed(j,a.p) end
+            return same(a.p,t) and a.id==t.id and not a.drop
+        end
         if not a.collect then return liveTarget(mine.target) end
         local j=mine.collect
         if not j or j.state~=client.state or j.world~=api or not j.drop then return false end
@@ -4317,9 +4403,209 @@ do
     end
 end
 
+-- Only visit open cells on the original floor. Plan from the nearest reachable
+-- stance. Never ask the general tunnel planner to dig towards a base target.
+do
+    local function survey(j,pause)
+        local empty=0
+        local revision=j.revision
+        for z=j.z,j.z1 do
+            for x=j.x,j.x1 do
+                for y=j.y,j.y1 do
+                    local id=voxel(x,y,z)
+                    if id==nil then return nil,"Нет данных о блоках" end
+                    if id==Build.air then empty+=1 end
+                    pause()
+                end
+            end
+        end
+        if j.revision~=revision then return nil,"Область меняется" end
+        base.done=empty
+        ui.session.empty=empty
+        return empty==j.total
+    end
+    local function search(j,start,eye,tool)
+        local stamp,ops=os.clock(),0
+        local function pause()
+            ops+=1
+            if ops>=120 or os.clock()-stamp>.0014 then
+                coroutine.yield()
+                ops,stamp=0,os.clock()
+            end
+        end
+        if not j.scanned or base.done>=j.total then
+            local empty,why=survey(j,pause)
+            if empty==nil then return nil,why end
+            j.scanned=true
+            if empty then return nil,"Проверка",true end
+        end
+        local memo={}
+        local function read(x,y,z)
+            local key=key3(x,y,z)
+            if memo[key]==nil then
+                memo[key]=readLive(x,y,z) or false
+                pause()
+            end
+            return memo[key] or nil
+        end
+        local queue={{p=start}}
+        local seen={[key3(start.x,start.y,start.z)]=true}
+        local reason="Нет безопасного прохода"
+        local offset=eye.Y-start.y*B
+        local index=1
+        while index<=#queue and index<=j.total+1 do
+            local node=queue[index]
+            local p=node.p
+            local from=index==1 and eye or Vector3.new((p.x+.5)*B,p.y*B+offset,(p.z+.5)*B)
+            index+=1
+            -- Check adjacent columns before working straight overhead.
+            for d=1,#dirs+1 do
+                local dir=dirs[d]
+                local x,z=p.x+(dir and dir[1] or 0),p.z+(dir and dir[2] or 0)
+                if base.inside(j,x,j.y,z) then
+                    for y=j.y1,j.y,-1 do
+                        local v=read(x,y,z)
+                        if v and not v.air then
+                            local t=cell(x,y,z)
+                            t.id=v.id
+                            if not v.dig or not canDig(read,t) then
+                                reason="Опасный или защищённый блок"
+                            elseif not client.reg.CanHarvest(v.id,tool) then
+                                reason="Нужна другая кирка"
+                            elseif mine.inReach(from,p,t) then
+                                local path={}
+                                while node.prev do
+                                    local step=node.p
+                                    step.cuts={}
+                                    path[#path+1]=step
+                                    node=node.prev
+                                end
+                                return {path=path,target=t}
+                            end
+                            pause()
+                        end
+                    end
+                end
+                if dir then
+                    local nextPos=cell(x,j.y,z)
+                    local k=key3(x,j.y,z)
+                    if not seen[k] and base.allowed(j,nextPos) and standable(read,nextPos) then
+                        seen[k]=true
+                        queue[#queue+1]={p=nextPos,prev=node}
+                    end
+                end
+            end
+            pause()
+        end
+        local empty,why=survey(j,pause)
+        return nil,why or reason,empty
+    end
+    function base.valid(j)
+        return j and j.api==api and j.dimension==api.Dimension and j.seed==api.Seed
+            and j.char==player.Character and j.state==client.state and j.input==client.input
+    end
+    function base.start()
+        if mine.on then stopMine("Ручной стоп") return end
+        if not supported() then
+            tryResolve(os.clock())
+            if not supported() then base.note="Жду данные мира и реестр" return end
+        end
+        if mine.on or not alive then return end
+        local char=player.Character
+        local root=char and char:FindFirstChild("HumanoidRootPart")
+        local hum=char and char:FindFirstChildOfClass("Humanoid")
+        local p=root and where(root)
+        if not p or not hum or hum.Health<=0 or hum.FloorMaterial==Enum.Material.Air or not physicalFloor(root,p) then
+            base.note="Встань на безопасный пол" return
+        end
+        local eye,look=client.state.AimRay()
+        local j=eye and base.bounds(p,look,base.size)
+        if not j then base.note="Посмотри прямо перед собой" return end
+        if j.y<1 or j.y1>=Build.tallHeight-1 then base.note="За границей мира" return end
+        local tool=client.tools.MiningTool(client.state.GetHeldStack())
+        if not tool or tool.toolType~="pickaxe" then base.note="Возьми кирку" return end
+        if not enabled then toggleEnabled() end
+        j.api,j.dimension,j.seed,j.char,j.state,j.input=api,api.Dimension,api.Seed,char,client.state,client.input
+        j.revision=0
+        base.job,base.done,base.total=j,0,j.total
+        base.note="Проверяю область"
+        mine.start(true)
+    end
+    function base.step(root,hum,now,dt)
+        local j=base.job
+        if not base.valid(j) then stopMine("Мир или персонаж изменился") return end
+        if hum.FloorMaterial==Enum.Material.Air or math.abs(root.AssemblyLinearVelocity.Y)>B*2 then
+            stopMine("Потеря опоры") return
+        end
+        local tool=client.tools.MiningTool(client.state.GetHeldStack())
+        if not tool or tool.toolType~="pickaxe" then stopMine("Возьми кирку") return end
+        local p=where(root)
+        if not base.allowed(j,p) or not physicalFloor(root,p) then stopMine("Нет безопасной опоры") return end
+        if mine.action then
+            local a=mine.action
+            if a.walk then
+                if not performWalk(a,root,hum,now) then return end
+            else
+                performDig(a,root,hum,now,dt,tool)
+                if not mine.on or mine.action then return end
+                if voxel(a.p.x,a.p.y,a.p.z)==Build.air then
+                    base.done=min(j.total,base.done+1)
+                    ui.session.empty=base.done
+                end
+                cancelRoute("Проверяю область")
+                return
+            end
+        end
+        if not mine.target then
+            if not j.search then
+                local eye=client.state.AimRay()
+                if not eye then stopMine("Нет прицела") return end
+                j.origin=p
+                j.search=coroutine.create(function() return search(j,p,eye,tool) end)
+                mine.status="Проверяю область"
+            end
+            if not same(p,j.origin) then j.search=nil return end
+            local ok,result,why,empty=coroutine.resume(j.search)
+            if not ok then error(result) end
+            if coroutine.status(j.search)~="dead" then return end
+            j.search=nil
+            if not result then
+                if empty then
+                    if j.confirmed==j.revision then stopMine("Раскопка завершена") return end
+                    j.confirmed=j.revision
+                    return
+                end
+                stopMine(why or "Область недоступна")
+                return
+            end
+            j.confirmed=nil
+            mine.target,mine.path,mine.origin=result.target,result.path,p
+        end
+        local t=mine.target
+        if not same(p,mine.origin) or not base.inside(j,t.x,t.y,t.z) or voxel(t.x,t.y,t.z)~=t.id then
+            cancelRoute("Путь изменён") return
+        end
+        local step=mine.path[#mine.path]
+        if step then
+            if not base.allowed(j,step) then stopMine("Граница раскопки") return end
+            mine.action={p=step,from=p,walk=true,since=now,excavate=true}
+            performWalk(mine.action,root,hum,now)
+        elseif mine.inReach(client.state.AimRay(),p,t) and canDig(readLive,t) then
+            j.missed=0
+            mine.action={p=t,id=t.id,from=p,since=now,excavate=true}
+            performDig(mine.action,root,hum,now,dt,tool)
+        else
+            j.missed=(j.missed or 0)+1
+            if j.missed>=3 then stopMine("Нет прямой видимости") return end
+            cancelRoute("Проверяю видимость")
+        end
+    end
+end
+
 local function stepMine(dt)
     local now=os.clock()
     if not supported() then
+        if base.job then stopMine("Данные мира недоступны") return end
         if mine.seal then mine.stopSeal() end
         if sale.job then sale.disable("Нет данных") end
         if mine.action or mine.plan or mine.target then cancelRoute("Жду чанки") end
@@ -4335,7 +4621,7 @@ local function stepMine(dt)
         mine.waitApi=true
         if now-mine.started>2 and mine.reported~=why then
             mine.reported=why
-            warn("[LUCID v10] "..why.." | "..mode.." | "..tostring(issue or "OpenCraft")..
+            warn("[LUCID v11] "..why.." | "..mode.." | "..tostring(issue or "OpenCraft")..
                 " | registry="..tostring(client.verified==true)..
                 " | aim="..tostring(client.state and client.state.AimRay~=nil)..
                 " | input="..tostring(client.input~=nil))
@@ -4346,6 +4632,7 @@ local function stepMine(dt)
     end
     mine.waitApi=nil
     if not safeInput() then
+        if base.job and (player:GetAttribute("OC_CameraMode") or 0)~=Build.first then stopMine("Нужен вид от 1-го лица") return end
         if not pointer.focused or not screen.Enabled then stopMine("Пауза") return end
         if sale.job then stopMine("Продажа прервана") return end
         cancelRoute((player:GetAttribute("OC_CameraMode") or 0)~=Build.first and "Нужен вид от 1-го лица" or "Пауза ввода")
@@ -4358,6 +4645,7 @@ local function stepMine(dt)
         or (mine.char and mine.char~=char) then stopMine("Нет опоры") return end
     mine.char=char
     if root.Anchored or hum.Sit or not api.HasCollision(root.Position) then
+        if base.job then stopMine("Нет опоры") return end
         if sale.job then sale.disable("Пауза продажи") end
         cancelRoute("Жду опору")
         return
@@ -4369,6 +4657,7 @@ local function stepMine(dt)
         end
         if sale.step(now) then return end
     end
+    if base.job then base.step(root,hum,now,dt) return end
     if mine.water(root,now,dt) then return end
     if not mine.action then sale.observe(now,false) end
     local tool=client.tools.MiningTool(client.state.GetHeldStack())
@@ -4454,21 +4743,23 @@ local function stepMine(dt)
         performWalk(mine.action,root,hum,now)
     end
 end
-local function startMine()
+local function startMine(excavate)
+    base.notice=nil
     mine.char=nil
     mine.lastPickup=nil
     mine.owner,mine.params=nil,nil
     mine.reported=nil
     mine.started=os.clock()
     ui.begin(mine.started)
+    if excavate then ui.session.volume=base.total ui.session.empty=0 end
     mine.nextWater,mine.retryWater=0,0
-    sale.begin()
+    if not excavate then sale.begin() end
     mine.nextPlan=0
     mine.nextAim=0
     mine.on=true
     client.dirty=true
     forceRefresh=true
-    mine.status="Ищу руду"
+    mine.status=excavate and "Проверяю область" or "Ищу руду"
     mine.paint()
     setOpen(false)
 end
