@@ -1,5 +1,5 @@
--- LUCID Unified v22 | OpenCraft 0.2.3 | F6: free camera
--- Based on v21, Git blob beac8fc8d8ac3bdbd168a6700794751fa7e4b1d1.
+-- LUCID Unified v23 | OpenCraft 0.2.3 | F6: free camera
+-- Based on v22, Git blob 29b0626cadb30b5b1d6ea39c6374476af7dd3acc.
 -- G: Aura, J: Focus. Flight uses local character physics. No server state overrides.
 -- XRay v12 f1fda1f62a1a120726145262255852db47c7f9481f6affe944532a715643d033
 -- Focus 46348fe069fc498747465d4c793bdd1b1e1c06c0d6b5106ac0bdab7ce2b3f67a
@@ -10,6 +10,9 @@
 local Build = {
     place = 82093421323837, version = "0.2.3",
     shared = "OpenCraftShared", client = "OpenCraftClient", world = "OpenCraftWorld",
+    -- Movement: Dump_82093421323837 (3).zip, SHA-256 da76659309627e732ddcc270dfb0c4fbbccbe3da0ff4fcbce3a27fb1acc2869e
+    -- CharacterController p70 setFlying / p212 stepFlight; client pose and actuator parameters.
+    flightPose={torque=1000000,response=30,forceWeight=4,minHorizontalSquared=.25},
     -- Constants and ChunkMath: +Y up, 4 studs/block, index = x + 16*z + 256*y.
     side = 16, block = 4, heights = {[128]=true, [384]=true}, bytes = 2, mask = 1023,
     -- BlockRegistry keys, RestBlocks (copper), instances.txt (rendered parts).
@@ -6668,7 +6671,7 @@ end
 app.blockRange=cfg.blockRadius app.distances=true app.unit=true app.auction=false
 -- User-observed working setting in v21. Not a verified server limit.
 app.speed=8 app.noclip=false
-app.run=false app.runSpeed=12 app.strafe=false app.orbit=3 app.reverse=false
+app.run=false app.runSpeed=14 app.strafe=false app.orbit=3 app.reverse=false
 app.survey=false
 local survey={rows={},shown={},page=1,status="Сканер выключен",points={},segments={}}
 -- Local physics, in blocks/sec. Never change server flags or shared movement constants.
@@ -6716,6 +6719,12 @@ function flight.syncClip(ch)
         end
     end
 end
+function flight.releasePose()
+    if flight.align then flight.align:Destroy() flight.align=nil end
+    local h=flight.hum
+    if flight.poseOwned and h and h.Parent and h.PlatformStand then h.PlatformStand=flight.wasStanding end
+    flight.hum,flight.poseOwned,flight.wasStanding,flight.heading=nil,nil,nil,nil
+end
 function flight.stop(note)
     local wasOn=flight.on
     flight.on=false
@@ -6723,7 +6732,9 @@ function flight.stop(note)
     if flight.death then flight.death:Disconnect() flight.death=nil end
     flight.sample=nil
     if flight.motor then flight.motor:Destroy() flight.motor=nil end
+    flight.releasePose()
     if flight.attachment then flight.attachment:Destroy() flight.attachment=nil end
+    flight.origin,flight.leaving,flight.missing,flight.blocked=nil,nil,nil,nil
     flight.root,flight.previous,flight.world,flight.seed,flight.dim=nil,nil,nil,nil,nil
     flight.velocity,flight.probe=Vector3.zero,nil
     flight.since,flight.speedLimit,flight.dt,flight.notice=nil,nil,nil,nil
@@ -6732,7 +6743,7 @@ function flight.stop(note)
     if flight.pad then flight.pad.Visible=false end
 end
 function flight.toggle()
-    if flight.on then flight.stop() return end
+    if flight.on then flight.requestExit("fly") return end
     if mine.on then flight.note="Сначала останови добычу" return end
     local motion,shapes=client.flight,client.shapes
     local c=client.constants
@@ -6748,11 +6759,13 @@ function flight.toggle()
     local ch=me.Character
     local root=ch and ch:FindFirstChild("HumanoidRootPart")
     local hum=ch and ch:FindFirstChildOfClass("Humanoid")
-    if not root or not hum or hum.Health<=0 or hum.SeatPart or root.Anchored or root:FindFirstChild("OpenCraftFly") then
+    if not root or not hum or hum.Health<=0 or hum.SeatPart or hum.Sit or hum.PlatformStand
+        or not validPos(root.Position) or root.Anchored or root:FindFirstChild("OpenCraftFly") then
         flight.note="Персонаж занят или уже в полёте" return
     end
     flight.restoreRun()
-    flight.last=nil
+    flight.last,flight.lastCorrection=nil,nil
+    flight.hum,flight.wasStanding,flight.origin=hum,hum.PlatformStand,root.Position/B
     flight.root,flight.world,flight.seed,flight.dim=root,active.api,active.seed,active.dim
     flight.death=hum.Died:Connect(function()
         if flight.root==root then flight.stop("Персонаж погиб") end
@@ -6773,25 +6786,83 @@ for i,dir in ipairs({1,-1}) do
     connect(key.InputEnded,function(input) flight.axis[input]=nil end)
 end
 connect(Input.InputEnded,function(input) flight.axis[input]=nil end)
-btn(flight.pad,0,98,44,40,"OFF",function() flight.stop() end)
+btn(flight.pad,0,98,44,40,"OFF",function() flight.requestExit("fly") end)
 function flight.buttons()
     flight.pad.Visible=flight.on and Input.TouchEnabled and not panel.Visible and screen.Enabled
     if not flight.pad.Visible then table.clear(flight.axis) end
 end
-function flight.read(x,y,z)
+function flight.solid(x,y,z)
     local a=flight.world
     if not a.IsLoaded(x,z) or (a.IsPending and a.IsPending(x,y,z)) then return -1 end
     local b=a.ChunkBuffer and a.ChunkBuffer(floor(x/S),floor(z/S))
     local tall=height(b)
     if not tall or y<0 or y>=tall then return -1 end
-    -- Keep unloaded chunks, pending cells and the vertical world edges blocking.
-    if flight.on and app.noclip and flight.clip then return Build.air end
     return buffer.readu16(b,((y*S+z%S)*S+x%S)*cfg.bytes)
+end
+function flight.read(x,y,z)
+    local value=flight.solid(x,y,z)
+    if value>=0 and flight.on and app.noclip and flight.clip then return Build.air end
+    return value
 end
 function flight.boxes(id,state,x,y,z)
     local shapes=client.shapes
-    if shapes.IsShaped(id) then return shapes.GetBoxes(id,state,"collision",flight.read,x,y,z) end
+    if shapes.IsShaped(id) then return shapes.GetBoxes(id,state,"collision",flight.solid,x,y,z) end
 end
+-- Real collision geometry is still needed when leaving Noclip.
+function flight.intersects(feet)
+    return client.flight.Penetrates(flight.solid,flight.boxes,feet)
+end
+function flight.requestExit(kind)
+    if flight.on and flight.clip and flight.leaving~=kind and flight.root and flight.root.Parent
+        and flight.hum and flight.hum.Parent and client.flight and client.flight.Penetrates then
+        local ok,inside=pcall(function()
+            local y=ext.feet(flight.root,flight.hum)
+            local p=flight.root.Position/B
+            return y and flight.intersects(Vector3.new(p.X,y,p.Z))
+        end)
+        if ok and inside then
+            flight.leaving=kind
+            app.noclip=true
+            flight.note="Выйди из блока  ·  повторное нажатие отключит сразу"
+            return
+        end
+    end
+    flight.leaving=nil
+    if kind=="fly" then flight.stop() else app.noclip=false flight.restoreClip() end
+end
+-- Match the local flight rig from CharacterController p70 and p212.
+function flight.drive(root,hum,velocity)
+    local pose=Build.flightPose
+    local force=root.AssemblyMass*workspace.Gravity*pose.forceWeight
+    if not flight.motor then
+        local facing=root.CFrame.LookVector
+        flight.heading=math.atan2(-facing.X,-facing.Z)
+        flight.attachment=new("Attachment",root,{Name="LucidFlightAnchor"})
+        flight.motor=new("LinearVelocity",root,{Name="LucidFlight",Attachment0=flight.attachment,
+            RelativeTo=Enum.ActuatorRelativeTo.World,VelocityConstraintMode=Enum.VelocityConstraintMode.Vector,
+            ForceLimitsEnabled=true,ForceLimitMode=Enum.ForceLimitMode.Magnitude,
+            MaxForce=force,VectorVelocity=velocity*B})
+        flight.align=new("AlignOrientation",root,{Name="LucidFlightAlign",Attachment0=flight.attachment,
+            Mode=Enum.OrientationAlignmentMode.OneAttachment,MaxTorque=pose.torque,Responsiveness=pose.response,
+            RigidityEnabled=false,CFrame=CFrame.Angles(0,flight.heading,0)})
+    end
+    if flight.motor.Parent~=root or flight.attachment.Parent~=root or flight.align.Parent~=root then return false end
+    if not hum.PlatformStand then
+        flight.poseOwned=true
+        hum.PlatformStand=true
+    end
+    if velocity.X^2+velocity.Z^2>pose.minHorizontalSquared then
+        local heading=math.atan2(-velocity.X,-velocity.Z)
+        if heading~=flight.heading then
+            flight.heading=heading
+            flight.align.CFrame=CFrame.Angles(0,heading,0)
+        end
+    end
+    if flight.motor.MaxForce~=force then flight.motor.MaxForce=force end
+    flight.motor.VectorVelocity=velocity*B
+    return true
+end
+
 -- FlightController.Sweep may push out of a solid. Only retain requested velocity.
 function flight.keep(wanted,actual)
     return math.sign(wanted)*clamp(actual*math.sign(wanted),0,math.abs(wanted))
@@ -6829,16 +6900,17 @@ function flight.measure(sample,pos,now,horizontal)
 end
 function flight.run(dt)
     local st=client.state
-    if not live or not focused or not screen.Enabled or not app.run or flight.on or not finite(dt) or dt<=0 or dt>.2
+    if not live or not focused or not screen.Enabled or not app.run or flight.on or not finite(dt) or dt<0 or dt>.35
         or panel.Visible or GS.MenuIsOpen or Input:GetFocusedTextBox() or mine.on or ext.cam or ext.job or ext.restore or opt.meal
         or not active.ready or not client.verified or not api or active.api~=api or active.dim~=api.Dimension
-        or active.seed~=api.Seed or not st or st.IsMenuOpen() or st.GameInputBlocked() then
+        or active.seed~=api.Seed or not st or st.Mounted or st.Sleeping or st.Gliding or st.Swimming or st.Climbing
+        or st.IsMenuOpen() or st.GameInputBlocked() then
         flight.restoreRun() return
     end
     local ch=me.Character
     local h=ch and ch:FindFirstChildOfClass("Humanoid")
     local root=ch and ch:FindFirstChild("HumanoidRootPart")
-    if not root or not h or h.Health<=0 or h.SeatPart or root.Anchored or root:FindFirstChild("OpenCraftFly")
+    if not root or not h or h.Health<=0 or h.SeatPart or h.Sit or h.PlatformStand or root.Anchored or root:FindFirstChild("OpenCraftFly")
         or not validPos(root.Position) or not validPos(h.MoveDirection) or not finite(root.AssemblyMass) or root.AssemblyMass<=0 then
         flight.restoreRun() return
     end
@@ -6847,9 +6919,14 @@ function flight.run(dt)
         flight.restoreRun() return
     end
     local move=Vector3.new(h.MoveDirection.X,0,h.MoveDirection.Z)
-    if move.Magnitude<.01 or h.FloorMaterial==Enum.Material.Air or h.Jump then flight.restoreRun() return end
+    -- Keep one planar constraint through jumping, freefall and brief input gaps.
+    if move.Magnitude<.01 or dt==0 then
+        if flight.runMotor then flight.runMotor.Enabled=false end
+        flight.runSample=nil
+        return
+    end
     if move.Magnitude>1 then move=move.Unit end
-    local speed=clamp(app.runSpeed,1,20)
+    local speed=clamp(app.runSpeed,1,22)
     local pos=root.Position/B
     local ahead=pos+move*max(1,speed*dt)
     if not api.IsLoaded(floor(pos.X),floor(pos.Z)) or not api.IsLoaded(floor(ahead.X),floor(ahead.Z)) then
@@ -6862,10 +6939,11 @@ function flight.run(dt)
             RelativeTo=Enum.ActuatorRelativeTo.World,VelocityConstraintMode=Enum.VelocityConstraintMode.Plane,
             PrimaryTangentAxis=Vector3.new(1,0,0),SecondaryTangentAxis=Vector3.new(0,0,1),
             ForceLimitsEnabled=true,ForceLimitMode=Enum.ForceLimitMode.Magnitude,
-            MaxForce=root.AssemblyMass*720,PlaneVelocity=desired})
+            MaxForce=root.AssemblyMass*820,PlaneVelocity=desired})
         flight.runRoot,flight.runWorld,flight.runSeed,flight.runDim=root,api,api.Seed,api.Dimension
     else
         flight.runMotor.PlaneVelocity=desired
+        if not flight.runMotor.Enabled then flight.runMotor.Enabled=true end
     end
     local sample,measured=flight.measure(flight.runSample,pos,os.clock(),true)
     flight.runSample=sample
@@ -6875,24 +6953,35 @@ end
 function flight.step(dt)
     local ch,root=me.Character,flight.root
     local hum=ch and ch:FindFirstChildOfClass("Humanoid")
-    if not live or not focused or not screen.Enabled or not ch or not hum or hum.Health<=0 or hum.SeatPart
+    if not live or not focused or not screen.Enabled or not ch or not hum or hum~=flight.hum or hum.Health<=0 or hum.SeatPart or hum.Sit
         or not root or root.Parent~=ch or root.Anchored or root:FindFirstChild("OpenCraftFly")
         or not active.ready or not client.verified or not client.input or not client.state or mine.on
+        or client.state.Mounted or client.state.Sleeping or client.state.Gliding
+        or not finite(root.AssemblyMass) or root.AssemblyMass<=0 or not validPos(hum.MoveDirection)
         or active.api~=flight.world or active.dim~=flight.dim or active.seed~=flight.seed
         or flight.world.Seed~=flight.seed or flight.world.Dimension~=flight.dim then
         flight.stop("Остановлен • персонаж или мир изменился") return
     end
-    if not finite(dt) or dt<=0 then flight.stop("Нет шага физики") return end
+    if dt==0 then return end
+    if not finite(dt) or dt<0 then flight.stop("Нет шага физики") return end
     local pos=root.Position/B
     if not validPos(pos) or dt>.35 then flight.stop("Остановлен • координаты или пауза") return end
     local now=os.clock()
     if flight.previous then
-        local state=flight.observe(pos-flight.previous,flight.velocity,flight.dt,now)
-        if state=="stop" then flight.stop("Повторный откат • полёт остановлен") return end
-        if state=="brake" then
+        local delta=pos-flight.previous
+        local state=flight.observe(delta,flight.velocity,flight.dt,now)
+        local dist=(pos-flight.origin).Magnitude
+        -- A stopped or sideways player can also snap back near the starting point.
+        if not state and dist<=.5 and (flight.previous-flight.origin).Magnitude>=1.5
+            and delta.Magnitude>max(1,flight.velocity.Magnitude*flight.dt*2+.5) then
+            state=flight.since and now-flight.since<4 and "stop" or "brake"
+        end
+        if state then
+            flight.lastCorrection=string.format("Скачок %.1f бл.  ·  до старта %.1f бл.",delta.Magnitude,dist)
+            if state=="stop" then flight.stop(flight.lastCorrection.."  ·  стоп") return end
             flight.velocity,flight.probe=Vector3.zero,nil
             flight.speedLimit=min(app.speed,8)
-            flight.sample=nil
+            flight.sample,flight.last=nil,nil
             flight.since,flight.notice=now,now+3
         end
     end
@@ -6903,7 +6992,19 @@ function flight.step(dt)
     if not footY then flight.stop("Нет данных о высоте ног") return end
     local feet=Vector3.new(pos.X,footY,pos.Z)
     if not height(flight.world.ChunkBuffer and flight.world.ChunkBuffer(floor(pos.X/S),floor(pos.Z/S))) then
-        flight.stop("Чанк недоступен") return
+        if not flight.motor or (flight.missing and now-flight.missing>.7) then flight.stop("Чанк недоступен") return end
+        flight.missing=flight.missing or now
+        flight.velocity,flight.probe,flight.sample=Vector3.zero,nil,nil
+        flight.motor.VectorVelocity=Vector3.zero
+        flight.note="Жду загрузку чанка"
+        return
+    end
+    flight.missing=nil
+    if flight.leaving and not flight.intersects(feet) then
+        local exit=flight.leaving
+        flight.leaving=nil
+        if exit=="fly" then flight.stop() return end
+        app.noclip=false
     end
     flight.syncClip(ch)
     local want=Vector3.zero
@@ -6921,10 +7022,17 @@ function flight.step(dt)
         if want.Magnitude>speed then want=want.Unit*speed end
     end
     local motion=client.flight
-    local smooth=motion.Smooth(flight.velocity,want,min(dt,.08),c.FLY_ACCEL_K,c.FLY_BRAKE_K,c.FLY_VERTICAL_K)
+    -- Do not carry momentum farther into a wall when the user reverses.
+    local previous=flight.velocity
+    if flight.clip then
+        previous=Vector3.new(previous.X*want.X>0 and previous.X or 0,
+            previous.Y*want.Y>0 and previous.Y or 0,previous.Z*want.Z>0 and previous.Z or 0)
+        if want:Dot(flight.velocity)<0 then flight.blocked=nil end
+    end
+    local smooth=motion.Smooth(previous,want,min(dt,.08),c.FLY_ACCEL_K,c.FLY_BRAKE_K,c.FLY_VERTICAL_K)
     if hover then smooth=Vector3.zero end
     if want.X==0 and want.Z==0 then smooth=Vector3.new(0,smooth.Y,0) end
-    if paused or smooth.Magnitude<.025 then smooth=Vector3.zero end
+    if paused or (want.Magnitude==0 and smooth.Magnitude<.025) then smooth=Vector3.zero end
     if smooth.Magnitude>speed then smooth=smooth.Unit*speed end
     local clipped=motion.Sweep(flight.read,flight.boxes,feet,smooth,dt,nil,nil,nil,root.AssemblyLinearVelocity/B)
     if not validPos(clipped) or clipped.Magnitude>app.speed*2+5 then flight.stop("Не удалось проверить траекторию") return end
@@ -6936,20 +7044,19 @@ function flight.step(dt)
         flight.probe={start=pos,dir=want.Unit,t=os.clock()}
     elseif os.clock()-flight.probe.t>=1.15 then
         if (pos-flight.probe.start):Dot(flight.probe.dir)<.15 then
-            flight.stop("Нет перемещения • полёт остановлен") return
+            if flight.clip then
+                flight.blocked=now+3
+                flight.velocity,flight.sample=Vector3.zero,nil
+                clipped=Vector3.zero
+            else
+                flight.stop("Нет перемещения • полёт остановлен") return
+            end
         end
         flight.probe=nil
     end
     -- Sweep may add a depenetration impulse. Don't feed that impulse back into Smooth.
     flight.velocity=Vector3.new(flight.keep(smooth.X,clipped.X),flight.keep(smooth.Y,clipped.Y),flight.keep(smooth.Z,clipped.Z))
-    if not flight.motor then
-        flight.attachment=new("Attachment",root,{Name="LucidFlightAnchor"})
-        flight.motor=new("LinearVelocity",root,{Name="LucidFlight",Attachment0=flight.attachment,
-            RelativeTo=Enum.ActuatorRelativeTo.World,VelocityConstraintMode=Enum.VelocityConstraintMode.Vector,
-            VectorVelocity=Vector3.zero,MaxForce=root.AssemblyMass*(workspace.Gravity+1200)})
-    end
-    if flight.motor.Parent~=root or flight.attachment.Parent~=root then flight.stop("Потерян контроллер") return end
-    flight.motor.VectorVelocity=clipped*B
+    if not flight.drive(root,hum,clipped) then flight.stop("Потерян контроллер") return end
     if paused or hover or want.Magnitude<.1 then
         flight.sample=nil
     else
@@ -6957,6 +7064,11 @@ function flight.step(dt)
         flight.sample=sample
         if measured then flight.last=measured end
     end
+    if flight.leaving then flight.note="Выйди из блока  ·  повторное нажатие отключит сразу" return end
+    if flight.lastCorrection and (paused or now<flight.notice) then
+        flight.note=flight.lastCorrection.."  ·  ≤ "..speed return
+    end
+    if flight.blocked and now<flight.blocked then flight.note="Нет перемещения  ·  смени направление" return end
     local caption=flight.clip and "Fly + Noclip" or "Fly"
     flight.note=caption.."  ·  "..(flight.last or "—").." бл/с  ·  "..
         (flight.speedLimit and "после отката ≤ "..speed or paused and "пауза" or "задано "..speed)
@@ -6975,7 +7087,7 @@ local function toggleRow(parent,y,title,id)
         if id=="aim" or id=="silent" or id=="follow" or id=="strafe" then dropAim() end
         if id=="survey" then survey.reset() end
         if id=="run" then flight.restoreRun() flight.runLast=nil end
-        if id=="noclip" and not app.noclip then flight.restoreClip() end
+        if id=="noclip" and not app.noclip then flight.requestExit("clip") end
         if id=="blocks" or id=="baseChunk" or id=="radar" then app.replan=true end
         if id=="trap" or id=="web" then
             local on=app[id]
@@ -7089,7 +7201,7 @@ toggleRow(people,243,"Следовать за целью","follow")
 adjust(people,290,"Поиск цели","chase",4,32," бл.")
 adjust(people,337,"Радиус Player ESP","range",cfg.lo,cfg.hi," бл.")
 local aimLine=caption(people,383,"")
-toggleRow(blocks,5,"Block ESP  ·  v22","blocks")
+toggleRow(blocks,5,"Block ESP  ·  v23","blocks")
 adjust(blocks,48,"Радиус по XZ","blockRange",cfg.lo,cfg.hi," бл.")
 toggleRow(blocks,91,"Дистанции по XZ","distances")
 toggleRow(blocks,134,"Base Chunk  ·  5+ сундуков","baseChunk")
@@ -7127,8 +7239,8 @@ local fly=btn(flying,18,8,472,38,"Fly",flight.toggle)
 adjust(flying,49,"Скорость Fly","speed",1,40," бл/с")
 toggleRow(flying,90,"Noclip  ·  только с Fly","noclip")
 local flyLine=caption(flying,129,"")
-toggleRow(flying,159,"Speed  ·  на земле","run")
-adjust(flying,201,"Скорость бега","runSpeed",1,20," бл/с")
+toggleRow(flying,159,"Speed  ·  бег и прыжки","run")
+adjust(flying,201,"Скорость бега","runSpeed",1,22," бл/с")
 flight.runLine=caption(flying,240,"")
 toggleRow(flying,270,"Target Strafe","strafe")
 adjust(flying,312,"Радиус круга","orbit",2,6," бл.")
@@ -7254,7 +7366,7 @@ table.insert(paints,function()
     paint(start,not farm.on) start.Text=farm.on and "Стоп   [H]" or "Начать поиск"
     farmLine.Text=farm.on and mine.status or farm.note or "Готов к запуску"
     totals.Text="Сломано  "..(farm.total or 0).."       Подобрано  "..(farm.picked or 0)
-    fly.Text=flight.on and "Fly  ·  выключить" or "Fly  ·  включить"
+    fly.Text=flight.on and "Fly v23  ·  выключить" or "Fly v23  ·  включить"
     flyLine.Text=flight.note
     flight.runLine.Text=not app.run and "Speed выключен" or flight.on and "Speed на паузе во время Fly" or
         "Последний замер бега  ·  "..(flight.runLast or "—").." бл/с"
@@ -9765,7 +9877,7 @@ local function restoreSettings()
     for _,k in ipairs(bools) do app[k]=value(k,app[k]) end
     for _,k in ipairs({"range","blockRange"}) do app[k]=value(k,app[k],cfg.lo,cfg.hi) end
     app.chase=value("chase",app.chase,4,32) app.speed=t.flight22==true and value("speed",app.speed,1,40) or app.speed
-    app.runSpeed=value("runSpeed",app.runSpeed,1,20)
+    app.runSpeed=value("runSpeed",app.runSpeed,1,22)
     app.orbit=value("orbit",app.orbit,2,6)
     app.reverse=value("reverse",false)
     group=value("group",group,1,#nav)
