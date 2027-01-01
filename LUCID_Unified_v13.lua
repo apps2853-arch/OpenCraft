@@ -1,5 +1,5 @@
--- LUCID Unified v16 | OpenCraft 0.2.3 | F6: free camera
--- Based on v15 (Git blob bd3ff8ac90bd3982b9378b50d567e68446a648f8).
+-- LUCID Unified v17 | OpenCraft 0.2.3 | F6: free camera
+-- Based on v16, Git blob 014ea3d571df8877ce368c5001508036ed39e668.
 -- G: Aura, J: Focus. Flight uses local character physics. No server state overrides.
 -- XRay v12 f1fda1f62a1a120726145262255852db47c7f9481f6affe944532a715643d033
 -- Focus 46348fe069fc498747465d4c793bdd1b1e1c06c0d6b5106ac0bdab7ce2b3f67a
@@ -60,7 +60,12 @@ Build.focus={place=Build.place,version=Build.version,first=Build.first,block=Bui
     silk="silk_touch",tries=3,
     -- ItemRegistry, VoxelRenderer p323, RangedWeapons, Shared projectile rules.
     totemKey="totem_of_undying",drops="OpenCraftDrops",projectiles="OpenCraftProjectiles",
-    rules={pearl="PearlFlight",throwable="ThrowableRules",weapon="WeaponRules",potion="PotionRules",combat="CombatRules"},
+    -- Shared.ShulkerBoxRules.SLOTS / Unpack, BlockRegistry.ID.Cobweb, Client.HitFeedback p3.
+    feedback="HitFeedback",webKey="cobweb",boxSlots=27,
+    -- Client.EntityFlames, JuiceFX, OffhandVisuals, WeatherFX, PotionFX.
+    effects={fire="OpenCraftFireOverlay",hurt="OpenCraftHurtVignette",pop="OpenCraftTotemFX",
+        lightning="OpenCraftLightningFlash",rain="OpenCraftRainSheets",weather="OpenCraftWeather",potion="OpenCraftPotionFX"},
+    rules={boxes="ShulkerBoxRules",pearl="PearlFlight",throwable="ThrowableRules",weapon="WeaponRules",potion="PotionRules",combat="CombatRules"},
     maxPages=512,maxRows=1024,arcTicks=80, -- local review / simulation budgets
     entities="OpenCraftBlockEntities",modelPrefix="SpawnerMob_",sync="BlockEntitySync",
     panels="OpenCraftSmpPanels",model="SmpPanelsModel",prefix="Slot_",auction="auction",
@@ -150,7 +155,7 @@ local function collectJobs(api, cache, x,y,z,r)
                             elseif job.buf~=buf then
                                 -- Some readers return fresh snapshots of the same column.
                                 -- Use the newest data, keeping completed slices in round-robin order.
-                                job.buf=buf
+                                job.buf=buf job.stamp=-1 job.hits=nil
                             end
                             job.dist = d2+dy*dy
                             nextCache[key] = job
@@ -1802,6 +1807,7 @@ local function initUI()
         if tint then f.ImageColor3=tint end
         return f
     end
+    ui.hudLogo=logo
     local function tint(f,c)
         if f.ClassName=="ImageLabel" then f.ImageColor3=c else f.TextColor3=c end
     end
@@ -2508,6 +2514,7 @@ local function initUI()
         fast(ui.loadedFast)
     end
     function perf.paintLight() bright(perf.bright) end
+    ui.paintBoost=function() fast(perf.on) end
     fast(perf.on)
     perf.paintLight()
     button(graphics,"Fast","",0,56,435,60,function() setFast(not perf.on) fast(perf.on) end)
@@ -2893,6 +2900,7 @@ local function resolve()
     client.shapes=module(sharedFolder,Build.focus.shapesModule)
     client.tools=module(sharedFolder,"EnchantRules")
     for key,mod in pairs(Build.focus.rules) do client[key]=module(sharedFolder,mod) end
+    client.feedback=module(folder,Build.focus.feedback)
     client.pose=module(folder,"ViewmodelPose")
     client.verified=versionOK and cm~=nil and cfg.REACH_BLOCKS==Build.reach and reg and reg.ID
         and reg.ID.Lava==Build.lava and reg.ID.Air==Build.air and reg.ID.Water==Build.water
@@ -2975,7 +2983,6 @@ local function refreshQueue(now,x,y,z)
         if not usable(api) then api=nil ids=nil else dimension=api.Dimension client.seed=api.Seed end
     end
     if not api or mode=="parts" or now-lastResolve>=12 or (mine.on and (not client.verified or mine.waitApi)) then tryResolve(now) end
-    refreshParts(now)
     local jobs,near={},{}
     mode="parts"
     if api then
@@ -2990,16 +2997,19 @@ local function refreshQueue(now,x,y,z)
         end
         if mode=="parts" then issue="Нет данных чанков" elseif issue=="Нет данных чанков" then issue=nil end
     end
+    if mode=="voxels" and client.verified then
+        if world then forgetParts() end
+    else refreshParts(now) end
     if #queue~=#jobs then client.dirty=true end
     for k,j in pairs(cache) do if near[k]~=j then client.dirty=true break end end
     queue,cache,cursor=jobs,near,1
 end
 local function processJobs(now)
     local t=os.clock()
-    local budget=perf.slow and 1 or 3
+    local budget=(perf.slow or Input.TouchEnabled) and 1 or 2
     for _=1,budget do
         local job=queue[cursor]
-        if not job or (job.stamp>=0 and now-job.stamp<(mine.on and 3.5 or 6)) then break end
+        if not job or (job.stamp>=0 and now-job.stamp<(mine.on and 3.5 or (changed and 20 or 6))) then break end
         if job.direct then
             local p=job.partial or {index=0,hits={}}
             job.partial=p
@@ -5743,6 +5753,16 @@ local function frameUpdate()
         return
     end
     local position=rootPart.Position
+    if not mine.on then
+        local needed=false
+        for _,ore in ipairs(ores) do if ore.on then needed=true break end end
+        if not needed then
+            if #queue>0 or anchor or world then reset() end
+            if not api or os.clock()-lastResolve>=12 then tryResolve(os.clock()) end
+            client.visible=0 footer.Text="Выбери руду для подсветки" forceRefresh=true
+            return
+        end
+    end
     local x,y,z=position.X/B,position.Y/B,position.Z/B
     if not (math.abs(x)<1e7 and math.abs(y)<1e7 and math.abs(z)<1e7) then
         if mine.on then stopMine("Нет координат") end
@@ -5750,7 +5770,8 @@ local function frameUpdate()
         return
     end
     local now=os.clock()
-    if forceRefresh or (client.rebuild and now-lastQueue>=.075) or now-lastQueue>=(mine.on and .34 or .55) or (lastPos and (position-lastPos).Magnitude>B*4) then
+    if forceRefresh or (client.rebuild and now-lastQueue>=.075) or now-lastQueue>=(mine.on and .34 or .55) or (client.queueOrigin and (position-client.queueOrigin).Magnitude>B*4 and now-lastQueue>=.15) then
+        client.queueOrigin=position
         client.rebuild=false
         lastQueue=now
         refreshQueue(now,x,y,z)
@@ -5760,10 +5781,21 @@ local function frameUpdate()
     local moved=not lastPos or (position-lastPos).Magnitude>=B*.45
     if forceRefresh or ((client.dirty or moved or now-lastDraw>1.5) and now-lastDraw>=(perf.slow and .32 or .19)) then
         lastDraw,lastPos=now,position
-        local hits=gatherParts(x,y,z,gather(cache,x,y,z,radius))
+        local hits=gather(cache,x,y,z,radius)
+        local buffered=mode=="voxels" and client.verified and api.IsLoaded and api.GetBlock and api.IsPending
+        if not buffered then hits=gatherParts(x,y,z,hits) end
         client.hits=hits
         if mine.on and not mine.target and #hits>0 then mine.nextPlan=min(mine.nextPlan,now+.03) end
         local pick=choose(hits,ores,limit)
+        -- Buffered hits were checked against raw voxels by gather. Only re-read
+        -- the bounded draw list here. Mining revalidates each candidate via voxel().
+        if buffered then
+            local n=0
+            for _,hit in ipairs(pick) do
+                if voxel(floor(hit.x),floor(hit.y),floor(hit.z))==hit.id then n+=1 pick[n]=hit end
+            end
+            for i=#pick,n+1,-1 do pick[i]=nil end
+        end
         drawBoxes(pick,position,#pick)
         client.visible=#pick
         local confirmed=0
@@ -5898,7 +5930,9 @@ local function btn(p,x,y,w,h,str,fn)
     return b
 end
 local ext={bases={},camNote="F6 • включить / выйти",trapNote="Первое лицо • одна коробка",totemNote="Ищу тотем после включения"}
-app.totem=false app.trap=false app.anyBlock=true app.radar=false app.items=false
+app.aspect=1 app.hudScale=100 app.preview=true app.noRender=false
+app.fire=true app.hurt=true app.pop=false app.rain=true app.lightning=true app.potion=true
+app.byHit=true app.web=false app.totem=false app.trap=false app.anyBlock=true app.radar=false app.items=false
 app.itemRadius=64 app.targetHud=true app.arcs=false app.camSpeed=12
 -- SmpPanels p106/p107, SmpPanelsModel.AuctionGrid. Only browse controls
 -- are available to the scanner. All prices are compared per item by default.
@@ -6285,8 +6319,15 @@ local function toggleRow(parent,y,title,id)
         app[id]=not app[id]
         if id=="aim" or id=="silent" or id=="follow" then dropAim() end
         if id=="blocks" or id=="baseChunk" or id=="radar" then app.replan=true end
-        if id=="trap" then
-            if app.trap then dropAim() ext.trapNote="Закрой меню для запуска" else ext.finish("Отключён") end
+        if id=="trap" or id=="web" then
+            local on=app[id]
+            if ext.job then app.trap=false ext.finish("Остановлен") end
+            ext.hit=nil
+            if on then
+                app.web=id=="web" app.trap=id=="trap" dropAim()
+                ext.trapNote=(app.web or app.byHit) and "Ударь игрока и отпусти кнопку" or "Закрой меню для запуска"
+                ext.noticeUntil=os.clock()+3
+            else ext.finish("Отключён") end
         end
         if id=="totem" then ext.totemCheck=nil ext.totemNote=app.totem and "Жду свободный инвентарь" or "Отключён" end
         if id=="otherLots" then market.reset() end
@@ -6316,21 +6357,23 @@ end
 local people,blocks,helpers,auctions=card(),card(),card(),card()
 local flying,options=card(),card()
 local combat,visuals=card(),card()
+local gfx,hide=card(),card()
 local group=1
 local nav={}
-for i,title in ipairs({"Игроки","Фарм / Fly","Аукцион","Модули"}) do
+for i,title in ipairs({"Игроки","Фарм","Аукцион","Модули","Вид"}) do
     local b=btn(ui.focusPage,0,1,160,40,title,function() group=i refresh() end)
     nav[i]=b
     table.insert(paints,function() paint(b,group==i) end)
 end
 ui.layoutFocus=function(narrow)
     local width=narrow and 514 or 1044
-    local w=floor((width-23)/4)
+    local w=floor((width-30)/5)
     for i,b in ipairs(nav) do b.Size=UDim2.fromOffset(w,40) b.Position=UDim2.fromOffset(1+(w+7)*(i-1),1) end
     blocks.Position=UDim2.fromOffset(narrow and 1 or 533,narrow and 500 or 55)
     flying.Position=blocks.Position
     options.Position=blocks.Position
     visuals.Position=blocks.Position
+    hide.Position=blocks.Position
 end
 ui.layoutFocus(ui.narrow)
 local function caption(p,y,s) return txt(p,18,y,474,27,s,14,muted) end
@@ -6413,15 +6456,21 @@ btn(options,18,286,472,40,"Повторить обзор",function() market.rese
 local extraNote=caption(options,333,"")
 caption(options,363,"Сравнение с медианой минимум двух других лотов.")
 caption(options,389,"Открой /ah без поиска. Покупка только вручную.")
-toggleRow(combat,14,"Auto Totem","totem")
-local totemLine=caption(combat,60,"")
-toggleRow(combat,105,"Auto Trap  ·  2×2×2","trap")
-toggleRow(combat,152,"Другой блок без обсидиана","anyBlock")
-local trapLine=caption(combat,199,"")
-caption(combat,231,"Ближайший игрок вне списка друзей. Радиус 5 блоков.")
-caption(combat,261,"Для крыши возможен прыжок и опоры над стеной.")
-toggleRow(combat,309,"Target HUD","targetHud")
-caption(combat,362,"Цель в прицеле, Auto Trap или KillAura.")
+toggleRow(combat,10,"Auto Totem","totem")
+local totemLine=caption(combat,50,"")
+toggleRow(combat,87,"Auto Trap  ·  2×2×2","trap")
+toggleRow(combat,134,"Другие блоки без обсидиана","anyBlock")
+toggleRow(combat,181,"Auto Web  ·  после удара","web")
+local trapLine=caption(combat,226,"")
+local trigger=btn(combat,18,255,472,34,"",function()
+    app.byHit=not app.byHit ext.hit=nil refresh()
+end)
+table.insert(paints,function()
+    trigger.Text=app.byHit and "Auto Trap    /    После удара" or "Auto Trap    /    Ближайший игрок • один раз"
+end)
+caption(combat,292,"Первое лицо. Отпусти удар. Для крыши возможен прыжок.")
+toggleRow(combat,324,"Target HUD","targetHud")
+caption(combat,374,"Приоритет у цели ловушки, удара и KillAura.")
 toggleRow(visuals,9,"Base Radar  ·  5+ сундуков","radar")
 caption(visuals,53,"Радиус как у Block ESP. Север сверху.")
 toggleRow(visuals,94,"Item ESP","items")
@@ -6431,8 +6480,32 @@ caption(visuals,231,"Зелёный — прогноз броска. Жёлты�
 btn(visuals,18,276,472,40,"Freecam   [F6]",function() ext.startCamera() end)
 adjust(visuals,326,"Скорость камеры","camSpeed",1,50," бл/с")
 local camLine=caption(visuals,378,"")
+toggleRow(gfx,10,"Shulker Preview","preview")
+caption(gfx,51,"Выбери шалкер в руке или на курсоре инвентаря.")
+adjust(gfx,94,"Размер HUD","hudScale",60,130,"%")
+local aspect=btn(gfx,18,151,472,41,"",function()
+    app.aspect=app.aspect%#ext.ratios+1 refresh()
+end)
+caption(gfx,197,"Кадрирование по центру без растяжения и изменения FOV.")
+local light=btn(gfx,18,247,472,41,"",function() perf.setBright(not perf.bright) refresh() end)
+local boost=btn(gfx,18,300,472,41,"",function() setFast(not perf.on) if ui.paintBoost then ui.paintBoost() end refresh() end)
+caption(gfx,358,"Общие настройки с вкладкой «Графика».")
+table.insert(paints,function()
+    aspect.Text="Aspect Ratio    /    "..ext.ratios[app.aspect][1]
+    light.Text="FullBright    /    "..(perf.bright and "Вкл" or "Выкл") paint(light,perf.bright)
+    boost.Text="FPS Boost    /    "..(perf.on and "Вкл" or "Выкл") paint(boost,perf.on)
+end)
+toggleRow(hide,10,"No Render","noRender")
+for i,pair in ipairs({{"Огонь на экране","fire"},{"Вспышка урона","hurt"},{"Анимация тотема","pop"},
+    {"Дождь и снег","rain"},{"Вспышка молнии","lightning"},{"Частицы зелий","potion"}}) do
+    toggleRow(hide,22+i*47,pair[1],pair[2])
+end
+caption(hide,362,"Вкл — скрывать эффект при активном No Render.")
+caption(hide,389,"При отключении настройки отображения вернутся.")
+
 table.insert(paints,function()
     combat.Visible=group==4 visuals.Visible=group==4
+    gfx.Visible=group==5 hide.Visible=group==5
     extraNote.Text=market.details or ""
     totemLine.Text=ext.totemNote trapLine.Text=ext.trapNote camLine.Text=ext.camNote
     people.Visible=group==1 blocks.Visible=group==1
@@ -6518,25 +6591,204 @@ local function buildWidget(p)
     return w
 end
 local pass=0
+-- Camera:WorldToScreenPoint and AbsolutePosition share the GUI origin. Cache
+-- the live origin after rotation/layout, never guess a notch or top-bar size.
+function ext.project(camera,point)
+    local p,on=camera:WorldToScreenPoint(point)
+    local o=ext.origin
+    return Vector3.new(p.X-o.X,p.Y-o.Y,p.Z),on and p.Z>.01
+end
+function ext.frame(parent,w,h,r)
+    local f=round(area(parent,0,0,w,h,rgb("0B0C0E")),r or 10)
+    f.BackgroundTransparency=.08
+    new("UIStroke",f,{Thickness=1,Color=rgb("494A50"),Transparency=.38})
+    return f
+end
+function ext.head(f,title,width)
+    ui.hudLogo(f,12,10,17)
+    local t=txt(f,36,3,width-46,28,title,12,white)
+    t.Font=Enum.Font.GothamBold
+    area(f,12,33,width-24,1,rgb("323336"))
+    return t
+end
+-- Explicit mattes with an exact central aperture. No edits to camera, aim or FOV.
+ext.ratios={{"Экран",0},{"4:3",4/3},{"5:4",5/4},{"16:9",16/9},{"16:10",16/10},{"21:9",21/9}}
+ext.mask={}
+for i=1,4 do
+    local f=area(layer,0,0,1,1,rgb("000000"))
+    f.ZIndex=6 f.Visible=false f.Active=false ext.mask[i]=f
+end
+function ext.aspectSize(w,h,r)
+    if r==0 or w<1 or h<1 then return 0,0 end
+    return math.round(max(0,(w-h*r)*.5)),math.round(max(0,(h-w/r)*.5))
+end
+function ext.layout()
+    local a=layer.AbsoluteSize
+    ext.origin=layer.AbsolutePosition
+    local index=screen.Enabled and not panel.Visible and not ext.cam and app.aspect or 1
+    if a==ext.size and index==ext.ratio and ext.oldScale==app.hudScale then return end
+    ext.oldScale=app.hudScale
+    ext.size,ext.ratio=a,index
+    local w,h=a.X,a.Y
+    local x,y=ext.aspectSize(w,h,ext.ratios[index][2])
+    for i,b in ipairs(ext.mask) do
+        local vertical=i<=2
+        b.Visible=vertical and x>0 or not vertical and y>0
+        b.Size=UDim2.fromOffset(vertical and x or w,vertical and h or y)
+        b.Position=UDim2.fromOffset(i==2 and w-x or 0,i==4 and h-y or 0)
+    end
+    local inset=screen.AbsolutePosition-ext.origin
+    local left,top=max(x,inset.X),max(y,inset.Y)
+    local innerW,innerH=w-2*x,h-2*y
+    local scale=min(Input.TouchEnabled and .76 or 1,innerW/330,innerH/370)*app.hudScale/100
+    scale=max(.25,min(scale,innerW/300,innerH/240))
+    for _,obj in ipairs({ext.hud,ext.radar,ext.tape,ext.report}) do obj.UIScale.Scale=scale end
+    ext.radar.Position=UDim2.fromOffset(left+12,top+max(8,(innerH-202*scale)*.29))
+    ext.hud.Position=UDim2.fromOffset((w-270*scale)*.5,y+innerH*.62)
+    ext.report.Position=UDim2.fromOffset((w-300*scale)*.5,y+innerH*.18)
+    ext.tape.UIScale.Scale=min(scale,innerW/435)
+    ext.tape.Position=UDim2.fromOffset((w-420*ext.tape.UIScale.Scale)*.5,y+innerH*.88)
+    local zoom=max(.2,min(1,(innerW-16)/470,innerH*.50/224))
+    ext.preview.UIScale.Scale=zoom
+    ext.preview.Position=UDim2.fromOffset(w*.5-235*zoom,y+innerH*.20)
+end
+
+-- Effects are owned by the place. Only override local drawing properties.
+-- Disconnect before restoring to avoid a write loop on unload.
+ext.fx={}
+function ext.releaseEffect(record)
+    if record.add then record.add:Disconnect() end
+    if record.remove then record.remove:Disconnect() end
+    for o,t in pairs(record.refs) do
+        t.link:Disconnect()
+        if o.Parent and o[t.key]==t.value then o[t.key]=t.before end
+    end
+end
+function ext.mute(record,o)
+    if record.refs[o] then return end
+    local k,value
+    if o:IsA("ScreenGui") or o:IsA("ParticleEmitter") or o:IsA("Beam") or o:IsA("Trail") or o:IsA("Light")
+        or o:IsA("BillboardGui") or o:IsA("SurfaceGui") then k,value="Enabled",false
+    elseif o:IsA("BasePart") or o:IsA("Decal") then k,value="LocalTransparencyModifier",1
+    else return end
+    local t={before=o[k],key=k,value=value}
+    record.refs[o]=t
+    t.link=o:GetPropertyChangedSignal(k):Connect(function()
+        if live and record.refs[o]==t and o[k]~=value then t.before=o[k] o[k]=value end
+    end)
+    if t.before~=value then o[k]=value end
+end
+function ext.effects()
+    for id,name in pairs(cfg.effects) do
+        local scene=id=="potion" or id=="weather" or id=="rain"
+        local on=app.noRender and app[id=="weather" and "rain" or id] and screen.Enabled and client.verified
+        local obj=on and (scene and workspace or gui):FindFirstChild(name)
+        local old=ext.fx[id]
+        if old and old.obj~=obj then ext.releaseEffect(old) ext.fx[id]=nil end
+        if obj and not ext.fx[id] then
+            local record={obj=obj,refs={}}
+            ext.fx[id]=record
+            ext.mute(record,obj)
+            if scene then
+                record.add=obj.DescendantAdded:Connect(function(o) ext.mute(record,o) end)
+                record.remove=obj.DescendantRemoving:Connect(function(o)
+                    local t=record.refs[o]
+                    if t then
+                        t.link:Disconnect() record.refs[o]=nil
+                        if o[t.key]==t.value then o[t.key]=t.before end
+                    end
+                end)
+                for _,o in ipairs(obj:GetDescendants()) do ext.mute(record,o) end
+            end
+        end
+    end
+end
+-- Shared.ShulkerBoxRules.DropStack stores packed rows under stack.data.box.
+function ext.unpackBox(stack)
+    local rules=client.boxes
+    if not rules or rules.SLOTS~=cfg.boxSlots or type(stack)~="table" or not finite(stack.id)
+        or not rules.IsBoxItem(stack.id) then return end
+    local box=type(stack.data)=="table" and stack.data.box
+    if type(box)~="table" then return {},"Нет данных о содержимом" end
+    local slots,count={},0
+    for _,row in pairs(box) do
+        count+=1
+        if count>cfg.boxSlots or type(row)~="table" or not finite(row.s) or row.s%1~=0
+            or row.s<1 or row.s>cfg.boxSlots or slots[row.s] or not finite(row.id) or row.id<=0 or row.id%1~=0
+            or not finite(row.count) or row.count%1~=0 or row.count<1 or not rules.CanHold(row.id) then
+            return {},"Неполные данные шалкера"
+        end
+        local item=client.items.Get(row.id)
+        if not item or not finite(item.maxStack) or row.count>item.maxStack then return {},"Неизвестный предмет" end
+        slots[row.s]={name=tostring(item.name or item.key or row.id),count=row.count,id=row.id}
+    end
+    return slots,("%d / %d"):format(count,cfg.boxSlots)
+end
+ext.preview=ext.frame(layer,470,224,12)
+ext.preview.Visible=false ext.preview.ZIndex=8
+new("UIScale",ext.preview,{Scale=1})
+ext.boxTitle=ext.head(ext.preview,"SHULKER",470)
+ext.boxLine=txt(ext.preview,10,190,450,28,"",14,muted,true)
+ext.tiles={}
+for i=1,cfg.boxSlots do
+    local b=btn(ext.preview,12+(i-1)%9*50,41+floor((i-1)/9)*49,46,45,"",11,function()
+        ext.selected=i ext.showSlot()
+    end)
+    b.TextWrapped=true
+    connect(b.MouseEnter,function() if not Input.TouchEnabled then ext.selected=i ext.showSlot() end end)
+    ext.tiles[i]=b
+end
+function ext.showSlot()
+    local row=ext.content and ext.content[ext.selected]
+    ext.boxLine.Text=row and ("#%d   %s   ×%d"):format(ext.selected,row.name,row.count) or "Наведи или нажми на ячейку"
+end
+function ext.boxView()
+    local st=client.state
+    local inv=st and st.Inventory
+    if not app.preview or not client.verified or not client.items or not inv or panel.Visible or not screen.Enabled
+        or not focused or GS.MenuIsOpen or ext.cam or not st.GetHeldStack then ext.preview.Visible=false return end
+    local stack=inv.cursor or st.GetHeldStack()
+    local items,info=ext.unpackBox(stack)
+    if not items then ext.preview.Visible=false return end
+    if ext.stack~=stack then ext.selected=nil ext.stack=stack end
+    ext.content=items
+    ext.boxTitle.Text="SHULKER    /    "..info
+    for i,b in ipairs(ext.tiles) do
+        local item=items[i]
+        local name=item and item.name or ""
+        local boundary=utf8.offset(name,6)
+        local short=boundary and name:sub(1,boundary-1) or name
+        local t=item and short.."\n×"..item.count or ""
+        if b.Text~=t then b.Text=t end
+        b.BackgroundColor3=ext.selected==i and rgb("24543D") or item and surface or rgb("16171A")
+        b.TextColor3=white
+    end
+    ext.showSlot()
+    ext.preview.Visible=true
+end
+
 local function drawPlayer(camera,p,root,head,hp,cap,dist,now)
-    local mid,visible=camera:WorldToViewportPoint(root.Position)
+    local mid,visible=ext.project(camera,root.Position)
     if not visible or mid.Z<.05 then return end
-    local h=head.Position.Y+head.Size.Y*.55
-    local top=camera:WorldToViewportPoint(Vector3.new(root.Position.X,h,root.Position.Z))
-    local bottom=camera:WorldToViewportPoint(Vector3.new(root.Position.X,root.Position.Y-max(root.Size.Y*.65,h-root.Position.Y),root.Position.Z))
+    local h=head.Position.Y+head.Size.Y*.52
+    local hum=root.Parent and root.Parent:FindFirstChildOfClass("Humanoid")
+    local feet=hum and ext.feet(root,hum)
+    local low=feet and feet*B or root.Position.Y-max(root.Size.Y*.65,h-root.Position.Y)
+    local top=ext.project(camera,Vector3.new(head.Position.X,h,head.Position.Z))
+    local bottom=ext.project(camera,Vector3.new(root.Position.X,low,root.Position.Z))
     if top.Z<.05 or bottom.Z<.05 then return end
     local height=clamp(math.abs(bottom.Y-top.Y),14,camera.ViewportSize.Y*1.6)
     local width=max(9,height*.5)
     local w=widgets[p] or buildWidget(p)
     local f=friends[p]
     local color=f and f.friend==true and green or allowed(f,now) and swatches[1] or muted
-    w.frame.Position=UDim2.fromOffset(math.round(mid.X-width*.5),math.round((top.Y+bottom.Y-height)*.5))
+    w.frame.Position=UDim2.fromOffset(math.round((max(top.X,bottom.X,mid.X)+min(top.X,bottom.X,mid.X)-width)*.5),math.round((top.Y+bottom.Y-height)*.5))
     w.frame.Size=UDim2.fromOffset(math.round(width),math.round(height))
     w.edge.Color=color
     w.tag.TextColor3=color
     w.tag.Visible=app.labels
     if app.labels then
-        local s=p.Name.."   "..math.round(dist).." бл.   "..(hp and math.ceil(hp).." HP*" or "HP ?")
+        local s=p.Name.."   "..math.round(dist).." бл.   "..(hp and math.ceil(hp).." HP" or "HP ?")
         if w.tag.Text~=s then w.tag.Text=s end
     end
     w.bar.Visible=app.labels and hp~=nil
@@ -6553,12 +6805,15 @@ end
 local list={}
 local nextList=0
 local function updatePlayers(cam,localPos,now)
-    if not app.players and not app.aim and not app.trap and not app.targetHud then hidePlayers() return end
+    if not app.players and not app.aim and not app.trap and not app.web and not app.targetHud then hidePlayers() return end
     pass+=1
     if now>=nextList then
         list=Players:GetPlayers()
         nextList=now+.3
     end
+    if not app.players and not app.aim and not app.trap and not app.web then hidePlayers() return end
+    if not app.players and now<(ext.nextFriends or 0) then return end
+    ext.nextFriends=now+.075
     local shown=0
     for _,p in ipairs(list) do
         if p~=me and p.Parent==Players and p.UserId>0 then
@@ -6566,7 +6821,7 @@ local function updatePlayers(cam,localPos,now)
             if root then
                 local dist=(root.Position-localPos).Magnitude/B
                 if dist<=max(app.range,app.chase) then
-                    if app.aim or app.players or app.trap then requestStatus(p,now) end
+                    if app.aim or app.players or app.trap or app.web then requestStatus(p,now) end
                     if app.players and dist<=app.range and shown<cfg.maxPlayers then
                         drawPlayer(cam,p,root,head,hp,cap,dist,now)
                         shown+=1
@@ -6579,7 +6834,7 @@ local function updatePlayers(cam,localPos,now)
 end
 local function safe()
     if not live or not focused or not screen.Enabled or panel.Visible or GS.MenuIsOpen or Input:GetFocusedTextBox()
-        or ext.cam or app.trap or ext.restore or not app.aim or (me:GetAttribute("OC_CameraMode") or 0)~=cfg.first then return false end
+        or ext.cam or ext.job or ext.restore or not app.aim or (me:GetAttribute("OC_CameraMode") or 0)~=cfg.first then return false end
     if not active.ready or not client.verified or not active.input or not active.state or not active.look
         or active.api~=api or active.api.Seed~=active.seed or active.api.Dimension~=active.dim then return false end
     local st=active.state
@@ -6828,15 +7083,21 @@ function ext.totem(now)
     end
     ext.totemNote="В инвентаре нет тотемов"
 end
-function ext.material(inv)
+function ext.material(inv,web)
     local best,score
     for i=1,Build.sale.slots do
         local stack=inv.slots[i]
-        if sale.plain(stack) then
+        if type(stack)=="table" and finite(stack.id) and stack.id%1==0 and stack.id>0 and finite(stack.count)
+            and stack.count%1==0 and stack.count>0 then
             local item=client.items.Get(stack.id)
             local id=item and item.blockId
-            local def=id and client.reg.Get(id)
-            if def and not def.liquid and client.reg.IsFullCube(id) and client.reg.IsSolid(id) then
+            if not finite(id) or not finite(item.maxStack) or stack.count>item.maxStack then continue end
+            local def=client.reg.Get(id)
+            if web then
+                if def and id==client.reg.ID.Cobweb and def.key==cfg.webKey then
+                    return {slot=i,id=stack.id,block=id,count=stack.count}
+                end
+            elseif def and not def.liquid and client.reg.IsFullCube(id) and client.reg.IsSolid(id) then
                 local obs=def.key=="obsidian"
                 local ok=obs or (app.anyBlock and (Build.terrain[def.key] or Build.plugs[def.key]
                     or (not def.interactive and not def.falling and not classify(def.key)
@@ -6875,13 +7136,26 @@ function ext.returnSlot(now)
     if (prev and prev.id)~=m.original or (cur and (cur.id~=m.id or cur.count>m.count)) then
         ext.restore=nil return
     end
-    if m.bag then sale.command(st,"swap",m.bag,m.back)
-    elseif m.back~=m.slot then sale.command(st,"select_hotbar",m.back) end
+    local ok
+    if m.bag then ok=sale.command(st,"swap",m.bag,m.back)
+    elseif m.back~=m.slot then ok=sale.command(st,"select_hotbar",m.back) end
+    if not ok then
+        ext.trapNote="Не удалось вернуть предмет • проверь слот" ext.noticeUntil=now+3
+    else
+        local held=st.GetHeldStack()
+        if inv.heldSlot~=m.back or (held and held.id)~=m.original then
+            ext.verifyBack={slot=m.back,id=m.original,at=now+.65,state=st,char=me.Character}
+        end
+    end
     ext.restore=nil
 end
 function ext.finish(reason)
     local j=ext.job
-    ext.job=nil app.trap=false
+    local keep=app.trap and app.byHit and j~=nil and not j.web
+    ext.job=nil app.trap=keep ext.hit=nil
+    if app.web and not j then app.web=false end
+    ext.noticeUntil=os.clock()+2.5
+    ext.nextTrap=os.clock()+.4
     ext.trapNote=reason or "Остановлен"
     if j and j.mat and (j.mat.bag or j.mat.back~=j.mat.slot) then
         ext.restore=j.mat ext.restore.untilAt=os.clock()+4
@@ -6962,25 +7236,100 @@ function ext.nearest(eye,now,radius,requireEnemy)
     end
     return best
 end
+-- HitFeedback.p3 emits a local prediction (PlayerHitFX consumes UserId).
+-- Keep a short-lived target through PrimaryDown. Never write the user's PrimaryDown.
+function ext.remember(p,now,predicted)
+    if not live or not (app.web or app.trap or app.targetHud) or panel.Visible or not focused or ext.cam
+        or not active.ready or not p or p==me or not p.Character or not me.Character then return end
+    if not predicted and ext.hit and ext.hit.predicted and now-ext.hit.at<.15 then return end
+    ext.hit={player=p,char=p.Character,owner=me.Character,world=active.api,dim=active.dim,seed=active.seed,
+        at=now,predicted=predicted}
+    if app.web or app.trap then requestStatus(p,now) end
+end
+function ext.lastHit(now)
+    local t=ext.hit
+    if not t then return end
+    if client.input and client.input.PrimaryDown and now-t.at<4 and not panel.Visible and focused then t.held=now end
+    if now-(t.held or t.at)>2.2 or t.owner~=me.Character or t.char~=t.player.Character or t.world~=active.api
+        or t.dim~=active.dim or t.seed~=active.seed or t.player.Parent~=Players then ext.hit=nil return end
+    return t.player
+end
+function ext.bindHits()
+    local h=client.feedback and client.feedback.PlayerHit
+    if ext.source==h then return end
+    if ext.hitLink then ext.hitLink:Disconnect() ext.hitLink=nil end
+    ext.source=h
+    if h and h.Connect then
+        ext.hitLink=h:Connect(function(id)
+            if type(id)=="number" and id>0 then ext.remember(Players:GetPlayerByUserId(id),os.clock(),true) end
+        end)
+    end
+end
+function ext.manual(now)
+    local down=client.input and client.input.PrimaryDown
+    local pressed=down and not ext.down
+    ext.down=down
+    if panel.Visible or not focused or GS.MenuIsOpen then ext.hit=nil return end
+    if not pressed or not ext.ready() or not active.state.AimRay then return end
+    local eye,dir=active.state.AimRay()
+    if not validPos(eye) or not validPos(dir) then return end
+    local best,distance
+    for _,p in ipairs(list) do
+        local _,root,head,hp=target(p)
+        if not hp then continue end
+        local d=(root.Position+head.Position)*.5-eye
+        local ahead=d:Dot(dir)
+        if ahead>0 and ahead<=cfg.combatReach*B and (not distance or ahead<distance)
+            and (d-dir*ahead).Magnitude<=B*.34 and clearRay(eye,eye+d) then best,distance=p,ahead end
+    end
+    if best then ext.remember(best,now,false) end
+end
+function ext.webCell(r,h,own)
+    local y=ext.feet(r,h)
+    if not finite(y) then return end
+    local p=cell(floor(r.Position.X/B),floor(y+.08),floor(r.Position.Z/B))
+    if ext.occupied(p,own,me.Character:FindFirstChildOfClass("Humanoid")) then return end
+    return p
+end
+function ext.blocked(p)
+    return api.IsPlaceBlocked and api.IsPlaceBlocked(p.x,p.y,p.z)
+end
 function ext.beginTrap(inv,st,eye,now)
-    local p=ext.nearest(eye,now,Build.reach,true)
-    if not p then ext.trapNote="Ищу цель в пределах 5 блоков" return end
-    local ch,r=target(p)
+    local p=ext.lastHit(now)
+    if not p and not app.web and not app.byHit then p=ext.nearest(eye,now,Build.reach,true) end
+    if not p then ext.trapNote=app.web and "Жду удар по игроку" or "Ищу цель в радиусе 5 блоков" return end
+    if not allowed(friends[p],now) then ext.trapNote="Проверяю цель • друзья исключены" return end
+    local ch,r,head,hp=target(p)
     local h=ch and ch:FindFirstChildOfClass("Humanoid")
     local feet=h and ext.feet(r,h)
     local own=me.Character and me.Character:FindFirstChild("HumanoidRootPart")
-    if not feet or not own or h.FloorMaterial==Enum.Material.Air then return end
+    if not hp or not finite(feet) or not own or (r.Position-eye).Magnitude>B*Build.reach
+        or not clearRay(eye,(head.Position+r.Position)*.5) then ext.trapNote="Цель вне видимости" return end
     local x,y,z=floor(r.Position.X/B+.5)-1,floor(feet+.15),floor(r.Position.Z/B+.5)-1
-    if y<1 or (math.abs(own.Position.X/B-x-1)<1.31 and math.abs(own.Position.Z/B-z-1)<1.31) then
-        ext.trapNote="Отойди за границу коробки" return
+    local cells
+    if app.web then
+        local q=ext.webCell(r,h,own)
+        if not q or voxel(q.x,q.y,q.z)~=Build.air or ext.blocked(q) or not ext.support(q,eye) then
+            ext.trapNote="Нет свободной клетки или опоры" return
+        end
+        cells={q}
+    else
+        if y<1 or (math.abs(own.Position.X/B-x-1)<1.31 and math.abs(own.Position.Z/B-z-1)<1.31) then
+            ext.trapNote="Отойди за границу коробки" return
+        end
+        if math.abs(feet-y)>.45 or not voxel(x,y-1,z) then ext.trapNote="Жду ровную поверхность" return end
+        cells=ext.shell(x,y,z)
     end
-    local m=ext.material(inv)
-    if not m then ext.finish("Нет подходящих блоков") return end
+    local m=ext.material(inv,app.web)
+    if not m then ext.finish(app.web and "Нет паутины" or "Нет подходящих блоков") return end
+    dropAim()
     if not ext.equip(inv,st,m) then ext.finish("Не удалось выбрать блок") return end
-    ext.job={player=p,char=ch,mat=m,owner=me.Character,world=active.api,dim=active.dim,seed=active.seed,x=x,y=y,z=z,cells=ext.shell(x,y,z),start=now,ready=now+.05,
-        last=now,cool={},placed=0}
-    ext.trapNote="Строю вокруг "..p.Name
+    ext.hit=nil
+    ext.job={player=p,char=ch,mat=m,owner=me.Character,world=active.api,dim=active.dim,seed=active.seed,
+        x=x,y=y,z=z,cells=cells,web=app.web,start=now,ready=now+.04,equipping=now+1.25,last=now,cool={},placed=0}
+    ext.trapNote="Выбираю слот • "..p.Name
 end
+
 -- One ledge above a wall gives the lid an exposed side face. Index zero
 -- is a temporary target, never counted among the 24 required shell cells.
 function ext.ledge(j,eye,own,hum,now)
@@ -7044,7 +7393,9 @@ end
 function ext.build(dt,now)
     local j=ext.job
     if mine.on or ext.cam or not ext.ready() then
-        if j then ext.finish("Остановлен • меню или мир") end
+        if j then ext.finish("Остановлен • меню или мир")
+        elseif mine.on then ext.trapNote="Останови добычу перед установкой"
+        elseif not active.ready then ext.trapNote="Жду мир OpenCraft" end
         return
     end
     if (me:GetAttribute("OC_CameraMode") or 0)~=cfg.first then
@@ -7053,9 +7404,14 @@ function ext.build(dt,now)
     end
     if dt<=0 or dt>.18 then return end
     if j and now-j.last>4 then ext.finish("Нет доступной грани • смени позицию") return end
-    if ext.restore or (j and now<j.ready) then return end
+    if ext.restore or ext.verifyBack or (j and now<j.ready) then return end
     local inv,st,inp=ext.inv()
-    if not inv or not inp.SecondaryPressed or not inp.SecondaryReleased or not st.AimRay then return end
+    if not inv then
+        if client.input and client.input.PrimaryDown then ext.trapNote="Отпусти удар для смены слота"
+        else ext.trapNote="Жду свободный инвентарь" end
+        return
+    end
+    if not inp.SecondaryPressed or not inp.SecondaryReleased or not st.AimRay then ext.finish("Нет управления установкой") return end
     if not api.Raycast or not api.IsPending or not active.look then ext.finish("Нет данных установки") return end
     local eye,dir=st.AimRay()
     local own=me.Character:FindFirstChild("HumanoidRootPart")
@@ -7072,26 +7428,46 @@ function ext.build(dt,now)
         or now-j.start>15 then ext.finish("Цель потеряна") return end
     local h=ch:FindFirstChildOfClass("Humanoid")
     local feet=ext.feet(r,h)
-    if not feet or math.abs(r.Position.X/B-j.x-1)>.75 or math.abs(r.Position.Z/B-j.z-1)>.75
-        or math.abs(feet-j.y)>.45 then ext.finish("Цель вышла из коробки") return end
+    if not feet or (not j.web and (math.abs(r.Position.X/B-j.x-1)>.75 or math.abs(r.Position.Z/B-j.z-1)>.75
+        or math.abs(feet-j.y)>.45)) then ext.finish("Цель вышла из коробки") return end
     if j.refill then
         if inv.heldSlot~=j.refill.slot or (inv.slots[j.refill.slot] and inv.slots[j.refill.slot].id)~=j.refill.id then
             ext.finish("Не подтверждён возврат слота") return
         end
         local fresh=ext.material(inv)
         if not fresh or not ext.equip(inv,st,fresh) then ext.finish("Блоки закончились") return end
-        j.mat,j.refill,j.ready,j.depleted=fresh,nil,now+.08,nil
+        j.mat,j.refill,j.ready,j.depleted,j.equipping=fresh,nil,now+.08,nil,now+1.25
         return
+    end
+    if j.equipping then
+        local held=st.GetHeldStack()
+        if inv.heldSlot~=m.slot or not held or held.id~=m.id or held.count<1 then
+            if now>=j.equipping then ext.finish("Смена слота не подтверждена") end
+            return
+        end
+        j.equipping=nil
     end
     if j.wait then
         local p=j.cells[j.wait]
         if voxel(p.x,p.y,p.z)==m.block then
             j.placed+=1 j.last=now j.wait=nil
+            if j.web then ext.finish("Паутина установлена") return end
         elseif now-j.sent>.65 then j.cool[j.wait]=now+.25 j.wait=nil
         else return end
     end
     if inv.heldSlot~=m.slot then ext.finish("Смена слота") return end
-    local idx,aim,done=ext.candidate(j,eye,own,me.Character:FindFirstChildOfClass("Humanoid"),r,h,now)
+    local idx,aim,done
+    if j.web then
+        local p=ext.webCell(r,h,own)
+        if not p or now-j.start>2.3 or voxel(p.x,p.y,p.z)~=Build.air or ext.blocked(p) then
+            ext.finish("Клетка недоступна") return
+        end
+        if (j.cool[1] or 0)>now then return end
+        j.cells[1]=p idx,aim,done=1,ext.support(p,eye),0
+        if not aim then ext.finish("Нет опоры для паутины") return end
+    else
+        idx,aim,done=ext.candidate(j,eye,own,me.Character:FindFirstChildOfClass("Humanoid"),r,h,now)
+    end
     if done==#j.cells then ext.finish("Готово • установлено "..j.placed) return end
     if not idx then j.ready=now+.055 ext.trapNote="Нужна видимая грань • "..done.."/24" return end
     local held=st.GetHeldStack()
@@ -7109,7 +7485,7 @@ function ext.build(dt,now)
     end
     j.depleted=nil
     if held.id~=m.id or held.count<1 then ext.finish("Предмет изменился") return end
-    ext.trapNote="Коробка 2×2×2 • "..done.."/24"
+    ext.trapNote=j.web and "Паутина • "..j.player.Name or "Коробка 2×2×2 • "..done.."/24"
     local p=j.cells[idx]
     local hit=api.Raycast(eye,dir,Build.reach)
     if not ext.face(hit,p) then
@@ -7121,7 +7497,7 @@ function ext.build(dt,now)
     local supportId=voxel(hit.vx,hit.vy,hit.vz)
     local def=supportId and client.reg.Get(supportId)
     if not def or not client.reg.IsFullCube(supportId) or def.interactive or (classify(def.key) and def.key~="obsidian")
-        or not ext.ready() or inp.PrimaryDown or inp.SecondaryDown or voxel(p.x,p.y,p.z)~=Build.air then return end
+        or not ext.ready() or inp.PrimaryDown or inp.SecondaryDown or ext.blocked(p) or voxel(p.x,p.y,p.z)~=Build.air then return end
     j.wait,j.sent,j.ready=idx,now,now+.03
     inp.SecondaryDown=true
     local ok,err=pcall(function() inp.SecondaryPressed:Fire() end)
@@ -7150,7 +7526,7 @@ function ext.stopCamera()
 end
 function ext.startCamera()
     if ext.cam then ext.stopCamera() return end
-    if mine.on or flight.on or app.trap or ext.restore then ext.camNote="Останови добычу, Fly и Auto Trap" return end
+    if mine.on or flight.on or app.trap or ext.job or ext.restore then ext.camNote="Останови добычу, Fly и Auto Trap" return end
     local camera=workspace.CurrentCamera
     local ch=me.Character
     if not camera or not ch or not active.ready then ext.camNote="Жду мир" return end
@@ -7223,41 +7599,45 @@ function ext.cameraFrame(dt)
     c.camera.CFrame=CFrame.new(c.pos)*rotation
     c.shown=c.camera.CFrame
 end
--- Radar uses only columns that passed the independent full-height chest check.
-ext.radar=round(area(layer,0,0,166,194,base),13)
-ext.radar.Position=UDim2.new(0,14,.32,0)
-ext.radar.Visible=false
-ext.radar.BackgroundTransparency=.12
-txt(ext.radar,11,4,144,23,"BASE   /   N ↑",13,green,true)
-area(ext.radar,82,30,1,125,surface)
-area(ext.radar,19,92,128,1,surface)
-round(area(ext.radar,80,90,6,6,white),3)
-ext.near=txt(ext.radar,6,158,154,29,"",12,white,true)
+-- Compact dark panels share the watermark's cut-L, hairline dividers and monochrome type.
+ext.radar=ext.frame(layer,180,202,12)
+ext.radarTitle=ext.head(ext.radar,"BASE RADAR",180)
+ext.north=txt(ext.radar,139,5,30,22,"N ↑",11,muted,true)
+for i=-2,2 do
+    local tone=rgb(i==0 and "404248" or "212327")
+    area(ext.radar,90+i*29,42,1,118,tone)
+    area(ext.radar,19,101+i*29,143,1,tone)
+end
+round(area(ext.radar,86,97,9,9,white),6)
+ext.heading=round(area(ext.radar,89,80,3,14,green),2)
+area(ext.radar,12,168,156,1,rgb("323336"))
+ext.near=txt(ext.radar,6,171,168,26,"",12,white,true)
 ext.dots={}
-ext.hud=round(area(layer,0,0,244,79,base),12)
-ext.hud.Position=UDim2.new(.5,-122,.68,0)
-ext.hud.BackgroundTransparency=.10 ext.hud.Visible=false
-ext.targetName=txt(ext.hud,14,6,217,24,"",16,white)
-ext.targetInfo=txt(ext.hud,14,29,217,20,"",13,muted)
-ext.bar=round(area(ext.hud,14,57,216,8,surface),4)
-ext.fill=round(area(ext.bar,0,0,216,8,green),4)
-ext.tape=round(area(layer,0,0,420,32,base),9)
-ext.tape.Position=UDim2.new(.5,-210,.91,0)
-ext.tape.Visible=false
+ext.hud=ext.frame(layer,270,88,13)
+ext.portrait=round(area(ext.hud,12,13,60,61,rgb("222328")),10)
+ext.initial=txt(ext.portrait,0,0,60,61,"",24,white,true)
+ext.avatar=round(new("ImageLabel",ext.portrait,{Size=UDim2.fromScale(1,1),BackgroundTransparency=1}),10)
+ext.targetName=txt(ext.hud,84,8,133,25,"",16,white)
+ext.targetName.Font=Enum.Font.GothamBold
+ext.targetInfo=txt(ext.hud,84,31,116,22,"",12,muted)
+ext.distance=txt(ext.hud,196,31,62,22,"",12,white)
+ext.distance.TextXAlignment=Enum.TextXAlignment.Right
+ext.percent=txt(ext.hud,216,8,42,25,"",13,green)
+ext.percent.TextXAlignment=Enum.TextXAlignment.Right
+ext.bar=round(area(ext.hud,84,59,174,9,rgb("2C2E34")),5)
+ext.chip=round(area(ext.bar,0,0,1,9,rgb("62646C")),5)
+ext.fill=round(area(ext.bar,0,0,1,9,green),5)
+ext.report=ext.frame(layer,300,33,10)
+ui.hudLogo(ext.report,11,9,18)
+ext.message=txt(ext.report,38,1,254,31,"",13,white)
+ext.tape=ext.frame(layer,420,32,9)
 ext.quote=txt(ext.tape,7,0,406,32,"",13,green,true)
-for _,pane in ipairs({ext.hud,ext.radar,ext.tape}) do
-    new("UIScale",pane,{Scale=Input.TouchEnabled and .74 or 1})
-    if Input.TouchEnabled then
-        if pane==ext.hud then pane.Position=UDim2.new(.5,-90,.63,0)
-        elseif pane==ext.tape then pane.Position=UDim2.new(.5,-155,.89,0)
-        else pane.Position=UDim2.new(0,9,.23,0) end
-    end
+for _,pane in ipairs({ext.hud,ext.radar,ext.tape,ext.report}) do
+    pane.Visible=false pane.ZIndex=7 new("UIScale",pane,{Scale=1})
 end
 function ext.drawRadar(position)
-    local dots=ext.dots
-    local count,nearest=0,nil
     local found={}
-    for _,j in ipairs(ext.bases or {}) do
+    for _,j in ipairs(ext.bases) do
         local x,z=j.x+S*.5,j.z+S*.5
         local dx,dz=x-position.X/B,z-position.Z/B
         local d=math.sqrt(dx*dx+dz*dz)
@@ -7266,20 +7646,21 @@ function ext.drawRadar(position)
         end
     end
     table.sort(found,function(a,b)return a.d<b.d end)
-    for i=1,min(#found,48) do
+    local scale=55/(app.blockRange+S)
+    local used=min(48,#found)
+    for i=1,used do
         local a=found[i]
-        local scale=60/(app.blockRange+S)
-        local dot=dots[i] or round(area(ext.radar,0,0,7,7,swatches[1]),4)
-        dots[i]=dot dot.Visible=true
-        dot.Position=UDim2.fromOffset(80+a.dx*scale,90+a.dz*scale)
-        count=i
+        local dot=ext.dots[i] or round(area(ext.radar,0,0,8,8,swatches[1]),4)
+        ext.dots[i]=dot dot.Visible=true
+        dot.Position=UDim2.fromOffset(86+a.dx*scale,97+a.dz*scale)
     end
-    for i=count+1,#dots do dots[i].Visible=false end
-    nearest=found[1]
-    ext.near.Text=nearest and ("%d, %d  ·  %d бл."):format(nearest.x,nearest.z,math.round(nearest.d)) or "Нет баз  ·  "..#found
+    for i=used+1,#ext.dots do ext.dots[i].Visible=false end
+    local near=found[1]
+    ext.radarTitle.Text="BASE   /   "..#found
+    ext.near.Text=near and ("%d, %d  ·  %d бл."):format(near.x,near.z,math.round(near.d)) or "Нет баз в радиусе"
 end
-function ext.targetCard(camera,position)
-    local selected=ext.job and ext.job.player or lock
+function ext.targetCard(camera,position,now)
+    local selected=ext.job and ext.job.player or ext.lastHit(now) or lock
     if not selected then
         local f=camera.CFrame
         local best=.985
@@ -7295,56 +7676,94 @@ function ext.targetCard(camera,position)
             end
         end
     end
-    if not selected then return end
+    if not selected then return false end
     local _,r,_,hp,cap=target(selected)
-    if not hp or not cap or cap<=0 then return end
-    ext.hud.Visible=true
-    ext.targetName.Text=selected.Name
-    ext.targetInfo.Text=("%.1f / %.1f HP    •    %.1f бл."):format(hp,cap,(r.Position-position).Magnitude/B)
-    ext.fill.Size=UDim2.fromScale(clamp(hp/cap,0,1),1)
-    ext.fill.BackgroundColor3=hp/cap<.3 and swatches[1] or green
+    if not hp or not cap or cap<=0 then return false end
+    local distance=(r.Position-position).Magnitude/B
+    if distance>app.range then return false end
+    local ratio=clamp(hp/cap,0,1)
+    if ext.shown~=selected then
+        ext.shown=selected ext.trail=ratio
+        ext.initial.Text=selected.Name:sub(1,1):upper()
+        ext.avatar.Image="rbxthumb://type=AvatarHeadShot&id="..selected.UserId.."&w=150&h=150"
+        ext.targetName.Text=selected.Name
+    end
+    ext.initial.Visible=not ext.avatar.IsLoaded
+    ext.targetInfo.Text=("%.1f / %.1f HP"):format(hp,cap)
+    ext.distance.Text=("%.1f бл."):format(distance)
+    ext.percent.Text=math.round(ratio*100).."%"
+    ext.fill.Size=UDim2.fromScale(ratio,1)
+    local color=ratio<.28 and swatches[1] or ratio<.55 and swatches[3] or green
+    ext.percent.TextColor3=color ext.fill.BackgroundColor3=color
+    ext.health=ratio
+    return true
 end
--- VoxelRenderer p323 and instances.txt: replicated Drop_* BaseParts, not DropVis_ clones.
+-- VoxelRenderer p323. Refresh names/counts at low frequency, project the live
+-- part at the current camera transform. Reuse tags and skip overlapping rows.
 ext.dropLabels={}
-function ext.items(position,now)
-    if now<(ext.nextDrops or 0) then return end
-    ext.nextDrops=now+.2
-    local folder=workspace:FindFirstChild(cfg.drops)
-    local rows={}
-    if folder and client.items then
-        for n,o in ipairs(folder:GetChildren()) do
-            if n>8192 then break end
-            if not o:IsA("BasePart") or not validPos(o.Position) then continue end
-            local id,count,dim=o:GetAttribute("ItemId"),o:GetAttribute("Count"),o:GetAttribute("Dimension")
-            if not finite(id) or id<=0 or id%1~=0 or (dim~=nil and dim~=active.dim) then continue end
-            local d=(o.Position-position).Magnitude/B
-            if d>app.itemRadius then continue end
-            local def=client.items.Get(id)
-            if def then
-                local amount=finite(count) and count>0 and count%1==0 and count<=1000000 and " ×"..count or ""
-                rows[#rows+1]={part=o,d=d,text=(def.name or def.key or tostring(id))..amount.."  ·  "..math.round(d).." бл."}
+ext.drops={}
+function ext.items(position,now,camera)
+    if now>=(ext.nextDrops or 0) then
+        ext.nextDrops=now+(perf.slow and .35 or .20)
+        local folder=workspace:FindFirstChild(cfg.drops)
+        ext.dropFolder=folder
+        local rows=ext.drops
+        table.clear(rows)
+        if folder and client.items then
+            for n,o in ipairs(folder:GetChildren()) do
+                if n>8192 then break end
+                if not o:IsA("BasePart") or not validPos(o.Position) then continue end
+                local d=(o.Position-position).Magnitude/B
+                if d>app.itemRadius then continue end
+                local id,count,dim=o:GetAttribute("ItemId"),o:GetAttribute("Count"),o:GetAttribute("Dimension")
+                if not finite(id) or id<=0 or id%1~=0 or (dim~=nil and dim~=active.dim) then continue end
+                local def=client.items.Get(id)
+                if def then
+                    local amount=finite(count) and count>1 and count%1==0 and count<=1000000 and " ×"..count or ""
+                    rows[#rows+1]={part=o,d=d,name=(def.name or def.key or tostring(id))..amount,
+                        dist=math.round(d).." бл.",dim=active.dim}
+                end
             end
         end
+        table.sort(rows,function(a,b)return a.d<b.d end)
     end
-    table.sort(rows,function(a,b)return a.d<b.d end)
-    local used=min(#rows,Input.TouchEnabled and 40 or 80)
-    for i=1,used do
-        local w=ext.dropLabels[i]
+    local cap=perf.slow and 20 or Input.TouchEnabled and 32 or 64
+    local scale=(Input.TouchEnabled and .83 or 1)*app.hudScale/100
+    local used=0
+    local occupied=ext.occupiedTags
+    table.clear(occupied)
+    for i,row in ipairs(ext.drops) do
+        if used>=cap or i>cap*6 then break end
+        if row.part.Parent~=ext.dropFolder or row.dim~=active.dim then continue end
+        local p,on=ext.project(camera,row.part.Position+Vector3.new(0,B*.50,0))
+        if not on then continue end
+        local x,y=floor(p.X/(103*scale)),floor(p.Y/(13*scale))
+        local k=x*65536+y
+        if occupied[k] or occupied[k+1] or occupied[k-1] or occupied[k+65536] or occupied[k-65536]
+            or occupied[k+65535] or occupied[k-65535] or occupied[k+65537] or occupied[k-65537] then continue end
+        occupied[k]=true used+=1
+        local w=ext.dropLabels[used]
         if not w then
-            local sign=new("BillboardGui",gui,{Name="DroppedItem",AlwaysOnTop=true,Size=UDim2.fromOffset(208,23),
-                StudsOffsetWorldSpace=Vector3.new(0,B*.55,0),LightInfluence=0})
-            local text=round(txt(sign,0,0,208,23,"",13,swatches[3],true),6)
-            text.BackgroundColor3=base text.BackgroundTransparency=.24
-            w={sign=sign,text=text} ext.dropLabels[i]=w
+            local sign=ext.frame(layer,202,24,7)
+            local scaler=new("UIScale",sign,{Scale=scale})
+            local diamond=area(sign,9,9,7,7,white) diamond.Rotation=45
+            area(sign,143,5,1,14,rgb("43454B"))
+            w={sign=sign,text=txt(sign,24,0,115,24,"",12,white),dist=txt(sign,147,0,51,24,"",11,muted,true),scale=scaler}
+            ext.dropLabels[used]=w
         end
-        w.sign.Adornee=rows[i].part w.sign.Enabled=true w.text.Text=rows[i].text
+        if w.scale.Scale~=scale then w.scale.Scale=scale end
+        if w.text.Text~=row.name then w.text.Text=row.name end
+        if w.dist.Text~=row.dist then w.dist.Text=row.dist end
+        w.sign.Position=UDim2.fromOffset(p.X-101*scale,p.Y-12*scale)
+        w.sign.Visible=true
     end
     ext.hideDrops(used)
 end
+ext.occupiedTags={}
 function ext.hideDrops(used)
     for i=used+1,#ext.dropLabels do
         local sign=ext.dropLabels[i].sign
-        if sign.Enabled then sign.Enabled=false sign.Adornee=nil end
+        if sign.Visible then sign.Visible=false end
     end
 end
 
@@ -7386,22 +7805,30 @@ function ext.launch(def,stack,eye,dir,owner,ground)
         end
     end
 end
-function ext.predict()
+function ext.predict(now)
     local st=active.state
     local char=me.Character
     local root=char and char:FindFirstChild("HumanoidRootPart")
     local hum=char and char:FindFirstChildOfClass("Humanoid")
     local stack=st and st.GetHeldStack and st.GetHeldStack()
     local def=stack and client.items and client.items.Get(stack.id)
-    if not def or not root or not hum or hum.Health<=0 or not st.AimRay or not api.Raycast then return end
+    if not def or not root or not hum or hum.Health<=0 or not st.AimRay or not api or not api.Raycast then return end
     local eye,dir=st.AimRay()
     if not validPos(eye) or not validPos(dir) or math.abs(dir.Magnitude-1)>.02 then return end
-    local pos,nextPoint=ext.launch(def,stack,eye,dir,root.AssemblyLinearVelocity,hum.FloorMaterial~=Enum.Material.Air)
+    local speed=root.AssemblyLinearVelocity
+    local ground=hum.FloorMaterial~=Enum.Material.Air
+    local prev=ext.prediction
+    if prev and ext.path and prev.id==stack.id and prev.api==api and now-prev.at<.10 and prev.ground==ground
+        and (prev.eye-eye).Magnitude<.017 and (prev.dir-dir).Magnitude<.0007 and (prev.speed-speed).Magnitude<.15 then
+        return ext.path
+    end
+    local pos,nextPoint=ext.launch(def,stack,eye,dir,speed,ground)
+    if pos then ext.prediction={id=stack.id,api=api,at=now,eye=eye,dir=dir,speed=speed,ground=ground} end
     if not pos then return end
     local path={pos}
     for _=1,cfg.arcTicks do
         local x,y,z=floor(pos.X/B),floor(pos.Y/B),floor(pos.Z/B)
-        if not api.IsLoaded(x,z) then break end
+        if y<0 or y>=Build.tallHeight or not api.IsLoaded(x,z) then break end
         local q=nextPoint(pos,api.GetBlock(x,y,z)==Build.water)
         if not validPos(q) then break end
         local d=q-pos
@@ -7418,11 +7845,9 @@ function ext.predict()
     end
     return path
 end
-function ext.line(camera,a,b,color,n)
-    local p=camera:WorldToViewportPoint(a)
-    local q=camera:WorldToViewportPoint(b)
+function ext.line(camera,p,q,color,n)
     if p.Z<.1 or q.Z<.1 then return n end
-    local w,h=camera.ViewportSize.X,camera.ViewportSize.Y
+    local w,h=ext.size.X,ext.size.Y
     if max(p.X,q.X)<0 or min(p.X,q.X)>w or max(p.Y,q.Y)<0 or min(p.Y,q.Y)>h then return n end
     local x,y=q.X-p.X,q.Y-p.Y
     local length=math.sqrt(x*x+y*y)
@@ -7445,8 +7870,9 @@ function ext.arcs(camera,now,show)
     local n=0
     ext.endDot.Visible=false
     if show then
+        ext.path=ext.predict(now)
         if now>=(ext.arcNext or 0) then
-            ext.arcNext=now+.06 ext.path=ext.predict()
+            ext.arcNext=now+.06
             -- RangedWeapons: OpenCraftProjectiles contains live BaseParts.
             -- Draw measured paths also for arrows, whose launch constants are server-side.
             local folder=workspace:FindFirstChild(cfg.projectiles)
@@ -7467,36 +7893,62 @@ function ext.arcs(camera,now,show)
             ext.actual=seen
         end
         if ext.path then
-            for i=2,#ext.path do n=ext.line(camera,ext.path[i-1],ext.path[i],green,n) end
+            local p=ext.project(camera,ext.path[1])
+            for i=2,#ext.path do
+                local q=ext.project(camera,ext.path[i])
+                n=ext.line(camera,p,q,green,n) p=q
+            end
             if ext.path.hit then
-                local p,on=camera:WorldToViewportPoint(ext.path[#ext.path])
+                local p,on=ext.project(camera,ext.path[#ext.path])
                 ext.endDot.Position=UDim2.fromOffset(p.X-4,p.Y-4) ext.endDot.Visible=on
             end
         end
         for part,hist in pairs(ext.actual) do
-            if part.Parent then for i=2,#hist do n=ext.line(camera,hist[i-1],hist[i],swatches[3],n) end end
+            if part.Parent and #hist>1 then
+                local p=ext.project(camera,hist[1])
+                for i=2,#hist do
+                    local q=ext.project(camera,hist[i])
+                    n=ext.line(camera,p,q,swatches[3],n) p=q
+                end
+            end
         end
     else
-        ext.path=nil table.clear(ext.actual) ext.arcNext=0
+        ext.path=nil ext.prediction=nil table.clear(ext.actual) ext.arcNext=0
     end
-    for i=n+1,#ext.segments do ext.segments[i].Visible=false end
+    for i=n+1,#ext.segments do if ext.segments[i].Visible then ext.segments[i].Visible=false end end
 end
 function ext.render(camera,root,now)
     local show=active.ready and screen.Enabled and not panel.Visible and camera and root and validPos(root.Position)
     ext.tape.Visible=app.auction and market.open==true and not panel.Visible
     if ext.tape.Visible then ext.quote.Text=market.status.."  "..(market.details or "") end
-    ext.hud.Visible=false ext.radar.Visible=false
-    if show then
-        if app.targetHud and now>=(ext.nextCard or 0) then
-            ext.nextCard=now+.065 ext.targetCard(camera,root.Position)
-        elseif app.targetHud then ext.hud.Visible=ext.cardShown==true end
-        if app.radar then
-            ext.radar.Visible=true
-            if now>=(ext.radarNext or 0) then ext.drawRadar(root.Position) ext.radarNext=now+.2 end
+    ext.report.Visible=not not (show and ((app.trap and not app.byHit) or ext.job or ext.hit and (app.web or app.trap)
+        or now<(ext.noticeUntil or 0)))
+    if ext.report.Visible then ext.message.Text=ext.trapNote end
+    if show and app.targetHud then
+        if now>=(ext.nextCard or 0) then
+            ext.nextCard=now+(perf.slow and .12 or .071)
+            ext.hud.Visible=ext.targetCard(camera,root.Position,now)
         end
+        if ext.hud.Visible then
+            local t=clamp((now-(ext.chipAt or now))*4,0,1)
+            ext.chipAt=now
+            ext.trail=max(ext.health,ext.trail+(ext.health-ext.trail)*t)
+            if math.abs(ext.trail-ext.health)<.002 then ext.trail=ext.health end
+            ext.chip.Size=UDim2.fromScale(ext.trail,1)
+        end
+    else ext.hud.Visible=false ext.nextCard=0 end
+    ext.radar.Visible=not not (show and app.radar)
+    if ext.radar.Visible then
+        local v=camera.CFrame.LookVector
+        local angle=math.atan2(v.X,-v.Z)
+        ext.heading.Rotation=math.deg(angle)
+        ext.heading.Position=UDim2.fromOffset(89+math.sin(angle)*13,94-math.cos(angle)*13)
+        if now>=(ext.radarNext or 0) then ext.drawRadar(root.Position) ext.radarNext=now+.2 end
     end
-    ext.cardShown=ext.hud.Visible
-    if show and app.items then ext.items(root.Position,now) else ext.hideDrops(0) ext.nextDrops=0 end
+    if show and app.items then ext.items(root.Position,now,camera)
+    else
+        if ext.nextDrops then ext.hideDrops(0) ext.nextDrops=nil table.clear(ext.drops) ext.dropFolder=nil end
+    end
     ext.arcs(camera,now,show and app.arcs and not ext.cam)
 end
 
@@ -7512,7 +7964,7 @@ local function hideBlocks()
     visible,labels={},{}
 end
 resetBlocks=function()
-    ext.bases={} ext.radarNext=0
+    ext.bases={} ext.radarNext=0 ext.pending=nil
     if edit then edit:Disconnect() edit=nil end
     cells,jobs,index={}, {},1
     nextBuild,nextShow,stamp=0,0,0
@@ -7568,7 +8020,7 @@ end
 local function invalidate(j)
     j.work,j.hits,j.surface,j.base,j.stamp=nil,nil,nil,false,-1
 end
-local function plan(pos)
+local function plan(pos,now)
     local a=active.api
     if not edit and a.BlockChanged and a.BlockChanged.Connect then
         edit=a.BlockChanged:Connect(function(x,y,z)
@@ -7576,7 +8028,7 @@ local function plan(pos)
             local j=cells[key3(floor(x/S),0,floor(z/S))]
             if j then
                 -- Keep validated markers until the replacement column is complete.
-                j.work,j.stamp=nil,-1
+                j.work,j.stamp,j.review=nil,-1,0
                 nextBuild=min(nextBuild,os.clock()+.05)
                 nextShow=0
             end
@@ -7615,6 +8067,10 @@ local function plan(pos)
         return l.key<r.key
     end)
     cells,jobs,index=fresh,q,1
+    ext.pending={}
+    for _,j in ipairs(jobs) do
+        if j.work or not j.hits or now>=(j.review or 0) then table.insert(ext.pending,j) end
+    end
     app.coverage=#q.."/"..total
 end
 
@@ -7700,7 +8156,11 @@ local function mark(pool,n,pos,size,color,alpha,depth)
             AlwaysOnTop=true,ZIndex=depth,Adornee=anchor,Transparency=alpha})
         pool[n]=w
     end
-    w.Size=size w.Color3=color w.CFrame=anchor.CFrame:ToObjectSpace(CFrame.new(pos)) w.Visible=true
+    local cf=anchor.CFrame:ToObjectSpace(CFrame.new(pos))
+    if w.Size~=size then w.Size=size end
+    if w.Color3~=color then w.Color3=color end
+    if w.CFrame~=cf then w.CFrame=cf end
+    if not w.Visible then w.Visible=true end
 end
 local function scan(now,pos)
     if not active.ready or not active.map or not next(active.map) then
@@ -7717,19 +8177,21 @@ local function scan(now,pos)
     local shift=not app.origin or (pos.X-app.origin.X)^2+(pos.Z-app.origin.Z)^2>=(B*3)^2
     if now>=nextBuild or app.lastRange~=r or shift then
         app.lastRange=r app.origin=pos
-        plan(pos) nextBuild=now+.55 nextShow=0
+        plan(pos,now) nextBuild=now+.65 nextShow=0
     end
     local t=os.clock()
+    local budget=perf.slow and .00055 or Input.TouchEnabled and .00085 or .00125
     for _=1,cfg.scanSlices do
-        local j=jobs[index]
+        local j=ext.pending and ext.pending[index]
         if not j then break end
         if readColumn(j,a,active.map) then
             stamp+=1 j.stamp=stamp index+=1
+            j.review=now+(edit and 16 or 4)
         end
-        if os.clock()-t>cfg.scanBudget then break end
+        if os.clock()-t>min(cfg.scanBudget,budget) then break end
     end
     if now<nextShow then return end
-    nextShow=now+.13
+    nextShow=now+(perf.slow and .26 or .16)
     if not anchor or not anchor.Parent then
         anchor=new("Part",workspace,{Anchored=true,Name="LucidFocusOrigin",CanQuery=false,CanCollide=false,CanTouch=false,
             CastShadow=false,Transparency=1,Size=Vector3.one,CFrame=CFrame.new(pos)})
@@ -7777,7 +8239,7 @@ local function scan(now,pos)
             end
         end
     end
-    for i=tileCount+1,#tiles do tiles[i].Visible=false end
+    for i=tileCount+1,#tiles do if tiles[i].Visible then tiles[i].Visible=false end end
     farm.candidates=candidates
     farm.scanned=samples>0 and not nearMissing
     local count,found=0,0
@@ -7816,7 +8278,7 @@ local function scan(now,pos)
             if #s>0 then table.insert(labels,{pos=v,k=i,text=s}) end
         end
     end
-    for i=count+1,#markers do markers[i].Visible=false end
+    for i=count+1,#markers do if markers[i].Visible then markers[i].Visible=false end end
     app.scanState="Базы "..baseCount.."  ·  ESP "..count.."/"..found.."  ·  Проверено "..samples.."  ·  Чанки "..app.coverage
     if tileCount>=cfg.markerLimit then app.scanState="Лимит поверхности  ·  "..app.scanState end
 end
@@ -7824,9 +8286,11 @@ end
 local function drawLabels(cam)
     local n=0
     local occupied={}
-    for _,h in ipairs(labels) do
-        if not app.blocks or n>=128 then break end
-        local p,on=cam:WorldToViewportPoint(h.pos+Vector3.new(0,B*.56,0))
+    local cap=perf.slow and 38 or Input.TouchEnabled and 64 or 128
+    local offset=Vector3.new(0,B*.56,0)
+    for index,h in ipairs(labels) do
+        if not app.blocks or n>=cap or index>max(256,cap*5) then break end
+        local p,on=ext.project(cam,h.pos+offset)
         if not on or p.Z<.01 or not kinds[h.k].on then continue end
         local px,py=math.round(p.X),math.round(p.Y)-10
         local wide=h.k==1 and max(55,7*#h.text+9) or 51
@@ -7851,13 +8315,14 @@ end
 
 
 local function drawLines(cam)
+    if not app.blocks and #visible==0 and #labels==0 and #traces==0 and #tags==0 then return end
     drawLabels(cam)
-    local size=cam.ViewportSize
-    local x,y=size.X*.5,size.Y*.5
+    local origin=ext.project(cam,cam.CFrame.Position+cam.CFrame.LookVector*B)
+    local x,y=origin.X,origin.Y
     local used=0
     if app.blocks then
         for _,h in ipairs(visible) do
-            local p,on=cam:WorldToViewportPoint(h.pos)
+            local p,on=ext.project(cam,h.pos)
             if on and p.Z>.01 and kinds[h.k].on and kinds[h.k].trace then
                 local dx,dy=p.X-x,p.Y-y
                 local len=math.sqrt(dx*dx+dy*dy)
@@ -7883,10 +8348,10 @@ local function drawLines(cam)
 end
 local early,late=name.."_Aim",name.."_Display"
 local teleport=game:GetService("TeleportService")
-local prefKey="Lucid16_"..cfg.place.."_"..cfg.version
-local bools={"players","silent","follow","labels","blocks","baseChunk","distances","unit","anyBlock","targetHud","items","arcs","otherLots","radar"}
+local prefKey="Lucid17_"..cfg.place.."_"..cfg.version
+local bools={"players","silent","follow","labels","blocks","baseChunk","distances","unit","anyBlock","targetHud","items","arcs","otherLots","radar","byHit","noRender","preview","fire","hurt","pop","rain","lightning","potion"}
 local function preferences()
-    local t={camSpeed=app.camSpeed,discount=app.discount,itemRadius=app.itemRadius,range=app.range,blockRange=app.blockRange,chase=app.chase,speed=app.speed,oresRadius=radius,
+    local t={aspect=app.aspect,hudScale=app.hudScale,camSpeed=app.camSpeed,discount=app.discount,itemRadius=app.itemRadius,range=app.range,blockRange=app.blockRange,chase=app.chase,speed=app.speed,oresRadius=radius,
         oreLimit=limit,alpha=alpha,fast=perf.on,bright=perf.bright==true,enabled=enabled,group=group}
     for _,k in ipairs(bools) do t[k]=app[k] end
     for i,k in ipairs(kinds) do t["b"..i]=k.on t["t"..i]=k.trace t["c"..i]=k.color end
@@ -7908,6 +8373,7 @@ local function save()
 end
 local function restoreSettings()
     local ok,t=pcall(function()return teleport:GetTeleportSetting(prefKey)end)
+    if ok and t==nil then ok,t=pcall(function()return teleport:GetTeleportSetting("Lucid16_"..cfg.place.."_"..cfg.version)end) end
     local legacy=ok and t==nil
     if legacy then ok,t=pcall(function()return teleport:GetTeleportSetting("Lucid13_"..cfg.place.."_"..cfg.version)end) end
     if not ok or type(t)~="table" then return end
@@ -7920,7 +8386,9 @@ local function restoreSettings()
     for _,k in ipairs(bools) do app[k]=value(k,app[k]) end
     for _,k in ipairs({"range","blockRange"}) do app[k]=value(k,app[k],cfg.lo,cfg.hi) end
     app.chase=value("chase",app.chase,4,32) app.speed=value("speed",app.speed,1,40)
-    group=value("group",group,1,4)
+    group=value("group",group,1,5)
+    app.aspect=value("aspect",1,1,#ext.ratios)
+    app.hudScale=value("hudScale",100,60,130)
     app.camSpeed=value("camSpeed",app.camSpeed,1,50)
     app.discount=value("discount",app.discount,1,90)
     app.itemRadius=value("itemRadius",app.itemRadius,6,196)
@@ -7969,6 +8437,7 @@ local function attach()
         local event=folder and folder:FindFirstChild(cfg.sync)
         if event and event:IsA("RemoteEvent") then connect(event.OnClientEvent,receive) active.sync=event end
     end
+    ext.bindHits()
     if app.auction and not market.model and client.verified and not market.loading then
         local ps=me:FindFirstChild("PlayerScripts")
         local folder=ps and ps:FindFirstChild(Build.client)
@@ -7983,6 +8452,8 @@ end
 ui.stopFocus=function()
     if not live then return end
     ext.stopCamera()
+    for _,record in pairs(ext.fx) do ext.releaseEffect(record) end
+    if ext.hitLink then ext.hitLink:Disconnect() end
     if ext.job then ext.finish() end
     pcall(ext.returnSlot,os.clock())
     for _,v in ipairs(ext.dropLabels) do v.sign:Destroy() end
@@ -7995,7 +8466,7 @@ ui.stopFocus=function()
     if anchor then anchor:Destroy() end
     display:Destroy()
 end
-connect(Input.WindowFocusReleased,function() focused=false ext.stopCamera() dropAim() flight.stop("Окно неактивно") end)
+connect(Input.WindowFocusReleased,function() focused=false ext.hit=nil ext.stopCamera() dropAim() flight.stop("Окно неактивно") end)
 connect(Input.WindowFocused,function() focused=true end)
 connect(GS.MenuOpened,function() ext.stopCamera() dropAim() end)
 connect(me.OnTeleport,function() if live then save() end end)
@@ -8006,21 +8477,38 @@ restoreSettings() refresh()
 connect(Run.Heartbeat,function()
     if not live then return end
     local now=os.clock()
-    if ext.restore or app.totem then
-        local ok,err=pcall(function() ext.returnSlot(now) ext.totem(now) end)
+    if ext.restore or app.totem or ext.verifyBack then
+        local ok,err=pcall(function()
+            local v=ext.verifyBack
+            if v then
+                if v.char~=me.Character or v.state~=client.state then ext.verifyBack=nil
+                elseif now>=v.at or v.state.InvPending()==0 then
+                    local held=v.state.GetHeldStack()
+                    if not v.state.Inventory or v.state.Inventory.heldSlot~=v.slot or (held and held.id)~=v.id then
+                        ext.trapNote="Возврат слота не подтверждён" ext.noticeUntil=now+3
+                    end
+                    ext.verifyBack=nil
+                end
+            end
+            ext.returnSlot(now) ext.totem(now)
+        end)
         if not ok then
-            app.totem=false ext.restore=nil ext.totemNote="Ошибка инвентаря • F9" warn("[LUCID] "..tostring(err))
+            app.totem=false ext.restore=nil ext.verifyBack=nil ext.totemNote="Ошибка инвентаря • F9" warn("[LUCID] "..tostring(err))
         end
     end
-    if now>=nextSave then nextSave=now+.65 save() end
+    if now>=nextSave then nextSave=now+1.6 save() end
     if now>=nextAttach then
         nextAttach=now+1
-        if not enabled and (app.aim or app.players or app.blocks or app.baseChunk or app.radar or app.items or app.arcs or app.trap or app.totem or app.targetHud or flight.on or app.auction or panel.Visible) then tryResolve(now) end
+        if not enabled and (app.aim or app.players or app.blocks or app.baseChunk or app.radar or app.items or app.arcs or app.trap or app.web or app.preview or app.noRender or app.totem or app.targetHud or flight.on or app.auction or panel.Visible) then tryResolve(now) end
         attach()
     end
     if now>=nextUI then
         nextUI=now+.15
-        local ok,err=pcall(market.draw)
+        local ok,err=pcall(ext.effects)
+        if not ok then app.noRender=false warn("[LUCID] No Render "..tostring(err)) end
+        ok,err=pcall(ext.boxView)
+        if not ok then ext.preview.Visible=false app.preview=false warn("[LUCID] Shulker "..tostring(err)) end
+        ok,err=pcall(market.draw)
         if not ok then market.clear() market.status="Нет данных страницы" if not market.error then warn(err) market.error=true end end
         if panel.Visible and ui.page==7 then refresh() end
         flight.buttons()
@@ -8059,11 +8547,16 @@ Run:BindToRenderStep(early,Enum.RenderPriority.Camera.Value-2,function(dt)
         if hum then hum:Move(Vector3.zero,false) hum.Jump=false end
         return
     end
-    if app.trap then
+    if app.trap or app.web then
         aura.resetDelta()
-        local ok,err=pcall(ext.build,dt,os.clock())
-        if not ok then ext.finish("Ошибка установки • F9") warn("[LUCID Trap] "..tostring(err)) end
-        return
+        local ok,err=pcall(function()
+            local now=os.clock()
+            ext.manual(now)
+            local hit=ext.lastHit(now)
+            if ext.job or hit or (app.trap and not app.byHit) then ext.build(dt,now) end
+        end)
+        if not ok then app.trap=false app.web=false ext.finish("Ошибка установки • F9") warn("[LUCID Trap] "..tostring(err)) end
+        if ext.job or ext.restore then return end
     end
     if not app.aim then return end
     local ok,err=pcall(approach,dt)
@@ -8083,11 +8576,12 @@ Run:BindToRenderStep(late,Enum.RenderPriority.Last.Value+2,function(dt)
     local cam=workspace.CurrentCamera
     local root=me.Character and me.Character:FindFirstChild("HumanoidRootPart")
     local now=os.clock()
+    ext.layout()
     if now>=(ext.retry or 0) then
         local ok,err=pcall(ext.render,cam,root,now)
         if not ok then ext.retry=now+2 warn("[LUCID HUD] "..tostring(err)) end
     end
-    if not app.aim and not app.trap and not app.targetHud and not app.players and not app.blocks and not app.baseChunk and not next(widgets) then return end
+    if not app.aim and not app.trap and not app.web and not app.targetHud and not app.players and not app.blocks and not app.baseChunk and not next(widgets) and #visible==0 and #labels==0 then return end
     if not cam or not root or not screen.Enabled or not validPos(root.Position) then
         hidePlayers() hideBlocks() return
     end
