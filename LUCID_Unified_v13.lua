@@ -1,4 +1,6 @@
--- LUCID Unified v13 | LocalScript | OpenCraft 0.2.3
+-- LUCID Unified v15 | LocalScript | OpenCraft 0.2.3
+-- Based directly on v13, Git blob a1630ceb05a5ddb4cc227585ca2eac50db7094ad.
+-- G: Aura, J: Focus. Flight uses local character physics. No server state overrides.
 -- XRay v12 f1fda1f62a1a120726145262255852db47c7f9481f6affe944532a715643d033
 -- Focus 46348fe069fc498747465d4c793bdd1b1e1c06c0d6b5106ac0bdab7ce2b3f67a
 -- Base: LUCID_XRay_v11.lua SHA-256 0e9ace48556cb2dbd2b2a73f89c9c862aa09afa941e2fb4028d63e62ddd00235
@@ -50,9 +52,12 @@ local Build = {
 -- Dump 301fabd0: Constants, ChunkMath, CharacterController.p187, BlockEntities,
 -- ItemRegistry, ui.SmpPanelsModel.AuctionGrid, SmpPanels.p76/p107 and EnchantRules.
 Build.focus={place=Build.place,version=Build.version,first=Build.first,block=Build.block,side=Build.side,
-    bytes=Build.bytes,mask=Build.mask,heights=Build.heights,range=106,angle=18,aimSpeed=540,
-    maxPlayers=96,maxTraces=8,blockRadius=96,lo=6,hi=196,perType=96,
-    silk="silk_touch",tries=3,flight="OC_FlyOn",adminFlight="OC_AdminFly",mode="GameMode",
+    bytes=Build.bytes,mask=Build.mask,heights=Build.heights,range=106,aimSpeed=1080,
+    maxPlayers=96,maxTraces=8,blockRadius=96,lo=6,hi=196,-- User settings and per-frame work limits
+    baseMin=5,scanBudget=.0024,scanSlices=36,markerLimit=3072,followRadius=12,
+    -- Shared.Constants, CharacterController p135/p136, movement.FlightController
+    combatReach=3.5,attackInterval=.14,flightModule="FlightController",shapesModule="BlockShapes",
+    silk="silk_touch",tries=3,
     entities="OpenCraftBlockEntities",modelPrefix="SpawnerMob_",sync="BlockEntitySync",
     panels="OpenCraftSmpPanels",model="SmpPanelsModel",prefix="Slot_",auction="auction",
     filters={
@@ -1926,6 +1931,7 @@ local function initUI()
         pages.ScrollingEnabled=true
         if not value and search:IsFocused() then search:ReleaseFocus() end
         panel.Visible=value
+        badge.Visible=not (ui.compact and value)
         if mine.paint then mine.paint() end
         if not value and layout and mine.on then layout() end
         if value then ui.nextMap=0 end
@@ -2523,18 +2529,24 @@ local function initUI()
         local narrow=x<.99*y or (x<655 and y>480)
         local w=narrow and 560 or 1091
         local s=clamp(min(x/1672,y/941),.78,1.3)
-        if touch then s=min(.89,(x-18)/w,(y-58)/(narrow and 760 or 446)) end
+        if touch then
+            local width=narrow and .88 or .74
+            s=min(.87,x*width/w,y*(narrow and .81/850 or .76/515))
+        end
         local minH=narrow and 600 or 398
         s=max(.05,min(s,(x-18)/w,(y-55)/minH))
-        local b=max(.05,min(touch and .8 or clamp(x/1672,.87,1.25),(x-22)/496,(y-6)/148))
-        local top=math.ceil(40*b)+ (touch and 12 or 27)
+        local b=max(.05,min(touch and min(.65,x*(narrow and .58 or .30)/496) or clamp(x/1672,.87,1.25),(x-22)/496,(y-6)/148))
+        local top=touch and 6 or math.ceil(40*b)+27
         local h=max(1,min(narrow and 1300 or 705,floor((y-top-8)/s)))
+        if touch then h=min(h,floor(y*(narrow and .83 or .76)/s)) end
         return narrow,w,h,s,b,top
     end
     layout=function()
         local a=root.AbsoluteSize
         if a.X<64 or a.Y<120 then return end
         local touch=Input.TouchEnabled and (not Input.KeyboardEnabled or a.X<920)
+        ui.compact=touch
+        badge.Visible=not (touch and panel.Visible)
         local narrow,w,h,s,b,top=ui.metrics(a.X,a.Y,touch)
         W,H=w,h
         badgeScale.Scale=b
@@ -2572,6 +2584,12 @@ local function initUI()
         move(mineButton,inner-235,9,218,50)
         move(base.button,inner-235,9,218,50)
         local start=headerY+88
+        if touch and ui.page==7 then
+            header.Visible=false
+            start=headerY+4
+        else
+            header.Visible=true
+        end
         local filter=ui.page==1
         footLine.Visible=not filter
         footer.Visible=not filter
@@ -2618,7 +2636,7 @@ local function initUI()
         move(percent,narrow and 424 or 198,393,75,39)
         place(panel,movedPanel and panel.Position.X.Offset or math.round((a.X-w*s)/2),
             movedPanel and panel.Position.Y.Offset or math.round(max(top,(a.Y-h*s)/2+4*s)))
-        local bx,by=touch and 9 or math.round(25*b),touch and 5 or math.round(19*b)
+        local bx,by=touch and 9 or math.round(25*b),touch and math.round(min(58,a.Y*.14)) or math.round(19*b)
         if not movedBadge and not touch then
             local ok,inset=pcall(function() return GuiService:GetGuiInset() end)
             if ok and inset and inset.Y>by then
@@ -2867,6 +2885,8 @@ local function resolve()
     local controls=folder and folder:FindFirstChild("controls")
     client.input=module(controls,"InputState")
     client.look=module(controls,"RobloxLook")
+    client.flight=module(folder and folder:FindFirstChild("movement"),Build.focus.flightModule)
+    client.shapes=module(sharedFolder,Build.focus.shapesModule)
     client.tools=module(sharedFolder,"EnchantRules")
     client.pose=module(folder,"ViewmodelPose")
     client.verified=versionOK and cm~=nil and cfg.REACH_BLOCKS==Build.reach and reg and reg.ID
@@ -5534,7 +5554,10 @@ do
         remove()
     end
     local function free()
-        return opt.free and mine.on and not base.job and not panel.Visible and safeInput()
+        return ui.auraFree or opt.free and mine.on and not base.job and not panel.Visible and safeInput()
+    end
+    function ui.endAuraView()
+        v.yaw,v.pitch,v.camera=nil,nil,nil
     end
     function opt.capture()
         if not free() then v.yaw,v.camera=nil,nil return end
@@ -5554,7 +5577,7 @@ do
             x,y=dx*k,dy*k
         end
         local touch=client.input and client.input.TouchLookDelta
-        if touch and touch.Magnitude>0 and touch~=mine.delta and look.TouchDegrees then
+        if touch and touch.Magnitude>0 and touch~=mine.delta and touch~=ui.auraDelta and look.TouchDegrees then
             local dx,dy=look.TouchDegrees(touch.X,touch.Y,v.pitch)
             local k=look.Mul(settings.lookTouchMul)
             x,y=x+dx*k,y+dy*k
@@ -5682,7 +5705,7 @@ Run:BindToRenderStep(mine.stepName,Enum.RenderPriority.Camera.Value-1,function(d
         return
     end
     local ok,err=pcall(function()
-        opt.capture()
+        if not ui.auraFree then opt.capture() end
         if (not farm.on and opt.food(now)) or not mine.on then return end
         stepMine(dt)
     end)
@@ -5822,14 +5845,6 @@ end
 local function allowed(info,now)
     return info~=nil and info.friend==false and now<info.expires
 end
-local function score(eye,forward,point,r,half)
-    local d=point-eye
-    local size=d.Magnitude
-    if not finite(size) or size<.01 or size>r*B then return end
-    local cosine=clamp(forward:Dot(d.Unit),-1,1)
-    if cosine<math.cos(math.rad(half)) then return end
-    return 1-cosine+size/(r*B)*.001
-end
 local function angles(look,delta,dt)
     local v=delta.Unit
     local y=math.atan2(-v.X,-v.Z)-math.atan2(-look.X,-look.Z)
@@ -5841,22 +5856,6 @@ local function readHealth(h)
     if not h then return end
     local n,cap=h.Health,h.MaxHealth
     if finite(n) and finite(cap) and cap>0 and n>=0 then return n,cap end
-end
-local function sampleColumn(buf,job)
-    local h=height(buf)
-    if not h or job.y<0 or job.y+S>h then return false end
-    local out={}
-    local start=job.y*S*S
-    for i=0,S*S*S-1 do
-        local id=bit32.band(buffer.readu16(buf,(start+i)*cfg.bytes),cfg.mask)
-        local k=job.ids[id]
-        if k then
-            local x,z,y=job.x+i%S,job.z+floor(i/S)%S,job.y+floor(i/(S*S))
-            out[#out+1]={id=id,k=k,x=x,y=y,z=z}
-        end
-    end
-    job.hits=out
-    return true
 end
 local live,focused=true,true
 local links={}
@@ -5876,7 +5875,7 @@ for i,v in ipairs(colors) do swatches[i]=rgb(v) end
 local display=new("ScreenGui",gui,{Name=name,DisplayOrder=308,ResetOnSpawn=false,ZIndexBehavior=Enum.ZIndexBehavior.Sibling,ScreenInsets=Enum.ScreenInsets.None})
 local dropAim,resetBlocks
 local layer=new("Frame",display,{Name="Overlay",Size=UDim2.fromScale(1,1),BackgroundTransparency=1})
-local app={players=false,blocks=false,aim=false,fov=cfg.angle,range=cfg.range,labels=true,aimState="Выкл"}
+local app={players=false,blocks=false,baseChunk=false,aim=false,silent=true,follow=true,chase=cfg.followRadius,range=cfg.range,labels=true,aimState="Выкл"}
 local active={ready=false}
 local function round(o,n) new("UICorner",o,{CornerRadius=UDim.new(0,n)}) return o end
 local function area(p,x,y,w,h,c)
@@ -6017,59 +6016,132 @@ end
 
 
 app.blockRange=cfg.blockRadius app.distances=true app.unit=true app.auction=false app.speed=11
-local flight={note="Полёт • двойной прыжок в разрешённом мире"}
-function flight.allowed()
-    return me:GetAttribute(cfg.mode)=="creative" or me:GetAttribute(cfg.flight)==true or me:GetAttribute(cfg.adminFlight)==true
-end
-function flight.active()
-    local ch=me.Character
-    local root=ch and ch:FindFirstChild("HumanoidRootPart")
-    return root and root:FindFirstChild("OpenCraftFly")~=nil
-end
-function flight.restore()
-    local c=flight.c
-    if c and not table.isfrozen(c) and c.FLY_SPEED_BLOCKS==flight.applied then c.FLY_SPEED_BLOCKS=flight.previous end
-    flight.c=nil
-end
-function flight.update()
-    local c=client.constants
-    if not flight.managed or not client.verified or not flight.allowed() or not flight.active() or not c or table.isfrozen(c)
-        or not finite(c.FLY_SPEED_BLOCKS) or c.FLY_SPEED_BLOCKS<=0 then flight.restore() return end
-    if c~=flight.c then flight.restore() flight.previous=c.FLY_SPEED_BLOCKS flight.c=c end
-    c.FLY_SPEED_BLOCKS=app.speed flight.applied=app.speed
+-- Local physics, in blocks/sec. Never change server flags or shared movement constants.
+local flight={on=false,note="Готов к запуску",axis={},velocity=Vector3.zero}
+function flight.stop(note)
+    local wasOn=flight.on
+    flight.on=false
+    if flight.motor then flight.motor:Destroy() flight.motor=nil end
+    if flight.attachment then flight.attachment:Destroy() flight.attachment=nil end
+    flight.root,flight.previous,flight.world,flight.seed,flight.dim=nil,nil,nil,nil,nil
+    flight.velocity,flight.probe=Vector3.zero,nil
+    table.clear(flight.axis)
+    if wasOn then flight.note=note or "Полёт отключён" end
+    if flight.pad then flight.pad.Visible=false end
 end
 function flight.toggle()
-    if not flight.allowed() then flight.note="Режим мира не разрешает Fly" return end
-    if flight.busy or mine.on or not client.verified or not client.input or not client.input.JumpPressed then
-        flight.note="Проверь ввод и останови добычу" return
+    if flight.on then flight.stop() return end
+    if mine.on then flight.note="Сначала останови добычу" return end
+    local motion,shapes=client.flight,client.shapes
+    if not client.verified or not active.ready or not client.input or not motion or not motion.Sweep
+        or not motion.Smooth or not shapes or not shapes.GetBoxes or not shapes.IsShaped then
+        flight.note="Жду мир, ввод и FlightController" tryResolve(os.clock()) return
     end
-    local inp,st,ch=client.input,client.state,me.Character
-    local start=flight.active()
-    local function valid()
-        local hum=ch and ch:FindFirstChildOfClass("Humanoid")
-        return live and focused and screen.Enabled and not panel.Visible and not mine.on and flight.allowed()
-            and ch==me.Character and hum and hum.Health>0 and not hum.Sit and not GS.MenuIsOpen and not Input:GetFocusedTextBox()
-            and st and st==client.state and st.IsMenuOpen and not st.IsMenuOpen() and st.GameInputBlocked and not st.GameInputBlocked()
-            and inp==client.input and not inp.JumpHeld
+    local ch=me.Character
+    local root=ch and ch:FindFirstChild("HumanoidRootPart")
+    if not root or root.Anchored or root:FindFirstChild("OpenCraftFly") then
+        flight.note="Персонаж занят или уже в полёте" return
     end
-    flight.busy=true
+    flight.root,flight.world,flight.seed,flight.dim=root,active.api,active.seed,active.dim
+    flight.on=true flight.note="Запуск полёта"
     setOpen(false)
-    task.spawn(function()
-        local ok=pcall(function()
-            task.wait(.06)
-            if not valid() or flight.active()~=start then return end
-            inp.JumpPressed:Fire()
-            task.wait(.11)
-            if valid() and flight.active()==start then inp.JumpPressed:Fire() end
-            task.wait(.35)
-        end)
-        flight.busy=false
-        if live then
-            flight.managed=ok and not start and flight.active()
-            flight.note=ok and flight.active()~=start and (start and "Полёт отключён" or "Полёт включён") or "Нет подтверждения • попробуй двойной прыжок"
-        end
-    end)
 end
+flight.pad=area(display,0,0,44,142,base)
+flight.pad.BackgroundTransparency=1
+flight.pad.Position=UDim2.new(1,-58,.36,0)
+flight.pad.Visible=false
+for i,dir in ipairs({1,-1}) do
+    local key=btn(flight.pad,0,(i-1)*49,44,44,dir==1 and "+" or "−",function() end)
+    key.TextSize=23
+    connect(key.InputBegan,function(input)
+        if input.UserInputType==Enum.UserInputType.Touch then flight.axis[input]=dir end
+    end)
+    connect(key.InputEnded,function(input) flight.axis[input]=nil end)
+end
+connect(Input.InputEnded,function(input) flight.axis[input]=nil end)
+btn(flight.pad,0,98,44,40,"OFF",function() flight.stop() end)
+function flight.buttons()
+    flight.pad.Visible=flight.on and Input.TouchEnabled and not panel.Visible and screen.Enabled
+    if not flight.pad.Visible then table.clear(flight.axis) end
+end
+function flight.read(x,y,z)
+    local a=flight.world
+    if not a.IsLoaded(x,z) or (a.IsPending and a.IsPending(x,y,z)) then return -1 end
+    local b=a.ChunkBuffer and a.ChunkBuffer(floor(x/S),floor(z/S))
+    local tall=height(b)
+    if not tall or y<0 or y>=tall then return -1 end
+    return buffer.readu16(b,((y*S+z%S)*S+x%S)*cfg.bytes)
+end
+function flight.boxes(id,state,x,y,z)
+    local shapes=client.shapes
+    if shapes.IsShaped(id) then return shapes.GetBoxes(id,state,"collision",flight.read,x,y,z) end
+end
+function flight.step(dt)
+    local ch,root=me.Character,flight.root
+    local hum=ch and ch:FindFirstChildOfClass("Humanoid")
+    if not live or not focused or not screen.Enabled or not ch or not hum or hum.Health<=0 or hum.SeatPart
+        or not root or root.Parent~=ch or root.Anchored or root:FindFirstChild("OpenCraftFly")
+        or not active.ready or not client.verified or not client.input or not client.state or mine.on
+        or active.api~=flight.world or active.dim~=flight.dim or active.seed~=flight.seed
+        or flight.world.Seed~=flight.seed or flight.world.Dimension~=flight.dim then
+        flight.stop("Остановлен • персонаж или мир изменился") return
+    end
+    if not finite(dt) or dt<=0 then return end
+    local pos=root.Position/B
+    if not validPos(pos) or dt>.35 or (flight.previous and (pos-flight.previous).Magnitude>max(4,app.speed*dt*2+2)) then
+        flight.stop("Остановлен • скачок позиции или пауза") return
+    end
+    flight.previous=pos
+    local input,st,c=client.input,client.state,client.constants
+    local paused=panel.Visible or GS.MenuIsOpen or Input:GetFocusedTextBox() or st.IsMenuOpen() or st.GameInputBlocked()
+    local h=root.Size.Y*.5 + hum.HipHeight
+    if hum.RigType~=Enum.HumanoidRigType.R15 then
+        local leg=ch:FindFirstChild("Right Leg")
+        if not leg then flight.stop("Нет данных о высоте ног") return end
+        h+=leg.Size.Y
+    end
+    local feet=pos-Vector3.new(0,h/B,0)
+    if not height(flight.world.ChunkBuffer and flight.world.ChunkBuffer(floor(pos.X/S),floor(pos.Z/S))) then
+        flight.stop("Чанк недоступен") return
+    end
+    local want=Vector3.zero
+    if not paused then
+        local move=hum.MoveDirection
+        local up=input.JumpHeld or Input:IsKeyDown(Enum.KeyCode.Space)
+        local down=input.SneakHeld or input.SneakToggle or Input:IsKeyDown(Enum.KeyCode.LeftShift)
+        local vertical=(up and 1 or 0)-(down and 1 or 0)
+        for _,value in pairs(flight.axis) do vertical+=value end
+        want=Vector3.new(move.X*app.speed,clamp(vertical,-1,1)*min(app.speed,c.FLY_VERTICAL_BLOCKS),move.Z*app.speed)
+    end
+    local motion=client.flight
+    local smooth=motion.Smooth(flight.velocity,want,dt,max(8,c.FLY_ACCEL_K),max(14,c.FLY_BRAKE_K),c.FLY_VERTICAL_K)
+    if paused or smooth.Magnitude<.025 then smooth=Vector3.zero end
+    local clipped=motion.Sweep(flight.read,flight.boxes,feet,smooth,dt,nil,nil,nil,root.AssemblyLinearVelocity/B)
+    if not validPos(clipped) or clipped.Magnitude>app.speed*2+5 then flight.stop("Не удалось проверить траекторию") return end
+    -- A live actuator alone does not establish movement. Observe actual displacement
+    -- only during sustained, unobstructed travel in one direction.
+    if paused or want.Magnitude<.8 or clipped.Magnitude<.65*want.Magnitude then
+        flight.probe=nil
+    elseif not flight.probe or flight.probe.dir:Dot(want.Unit)<.9 then
+        flight.probe={start=pos,dir=want.Unit,t=os.clock()}
+    elseif os.clock()-flight.probe.t>=1.15 then
+        if (pos-flight.probe.start):Dot(flight.probe.dir)<.15 then
+            flight.stop("Нет перемещения • полёт остановлен") return
+        end
+        flight.probe=nil
+    end
+    flight.velocity=clipped
+    if not flight.motor then
+        flight.attachment=new("Attachment",root,{Name="LucidFlightAnchor"})
+        flight.motor=new("LinearVelocity",root,{Name="LucidFlight",Attachment0=flight.attachment,
+            RelativeTo=Enum.ActuatorRelativeTo.World,VelocityConstraintMode=Enum.VelocityConstraintMode.Vector,
+            VectorVelocity=Vector3.zero,MaxForce=root.AssemblyMass*(workspace.Gravity+1200)})
+    end
+    if flight.motor.Parent~=root or flight.attachment.Parent~=root then flight.stop("Потерян контроллер") return end
+    flight.motor.VectorVelocity=clipped*B
+    flight.note=paused and "Пауза  ·  удержание высоты" or "Fly  ·  "..math.round(root.AssemblyLinearVelocity.Magnitude/B).." бл/с"
+end
+
 local paints={}
 local function refresh() for _,fn in ipairs(paints) do fn() end end
 local function paint(b,on)
@@ -6080,8 +6152,8 @@ local function toggleRow(parent,y,title,id)
     txt(parent,18,y,315,38,title,17)
     local b=btn(parent,380,y,110,38,"",function()
         app[id]=not app[id]
-        if id=="aim" then dropAim() end
-        if id=="blocks" and not app.blocks and not farm.on then resetBlocks() end
+        if id=="aim" or id=="silent" or id=="follow" then dropAim() end
+        if id=="blocks" or id=="baseChunk" then app.replan=true end
         if id=="auction" and not app.auction then market.disconnect() end
         refresh()
     end)
@@ -6094,7 +6166,7 @@ local function adjust(p,y,title,id,lo,hi,suffix)
     for i,step in ipairs({-10,-1,1,10}) do
         btn(p,({252,290,424,462})[i],y,34,38,step>0 and "+"..step or tostring(step),function()
             add(step)
-            if id=="speed" and flight.active() then flight.managed=true end
+            if id=="blockRange" then app.replan=true end
         end)
     end
     table.insert(paints,function() num.Text=app[id]..suffix end)
@@ -6126,18 +6198,19 @@ local function caption(p,y,s) return txt(p,18,y,474,27,s,14,muted) end
 txt(people,18,10,470,34,"Игроки",20)
 toggleRow(people,54,"Player ESP","players")
 toggleRow(people,102,"Имя, здоровье и дистанция","labels")
-toggleRow(people,150,"Aim Assist   [G]","aim")
-adjust(people,204,"Радиус игроков и цели","range",cfg.lo,cfg.hi," бл.")
-adjust(people,252,"Угол от прицела","fov",3,90,"°")
-caption(people,307,"Зелёные — друзья. Серые — статус дружбы неизвестен.")
-caption(people,336,"HP берётся из Humanoid. Во время добычи наведение на паузе.")
+toggleRow(people,149,"KillAura 360°   [G]","aim")
+toggleRow(people,196,"Silent Aim  ·  свободный обзор","silent")
+toggleRow(people,243,"Следовать за целью","follow")
+adjust(people,290,"Поиск цели","chase",4,32," бл.")
+adjust(people,337,"Радиус Player ESP","range",cfg.lo,cfg.hi," бл.")
 local aimLine=caption(people,383,"")
-toggleRow(blocks,12,"Block ESP","blocks")
-adjust(blocks,60,"Радиус блоков","blockRange",cfg.lo,cfg.hi," бл.")
-toggleRow(blocks,108,"Показывать расстояния","distances")
-caption(blocks,151,"Тип  /  ID                                              Цвет      Линия        ESP")
+toggleRow(blocks,5,"Block ESP","blocks")
+adjust(blocks,48,"Радиус по XZ","blockRange",cfg.lo,cfg.hi," бл.")
+toggleRow(blocks,91,"Дистанции по XZ","distances")
+toggleRow(blocks,134,"Base Chunk  ·  5+ сундуков","baseChunk")
+caption(blocks,171,"Тип  /  ID                                              Цвет      Линия        ESP")
 for i,k in ipairs(kinds) do
-    local y=179+(i-1)*35
+    local y=198+(i-1)*32
     local t=txt(blocks,18,y,242,31,"",15)
     local c=btn(blocks,276,y,54,30,"",function() k.color=k.color%#colors+1 refresh() end)
     local l=btn(blocks,339,y,70,30,"",function() k.trace=not k.trace refresh() end)
@@ -6167,12 +6240,12 @@ caption(helpers,352,"До трёх попыток. Открытие меню о�
 caption(helpers,382,"Подбор подтверждается приростом предметов в инвентаре.")
 txt(flying,18,10,470,34,"Полёт",20)
 local fly=btn(flying,18,55,472,42,"Fly",flight.toggle)
-adjust(flying,115,"Скорость без спринта","speed",1,40," бл/с")
-local flyLine=caption(flying,180,"")
-caption(flying,227,"WASD — движение. Прыжок — подъём. Приседание — спуск.")
-caption(flying,257,"Кнопка отправляет двойной прыжок контроллеру OpenCraft.")
-caption(flying,287,"Столкновения остаются включёнными.")
-caption(flying,317,"Скорость меняется по горизонтали в блоках за секунду.")
+adjust(flying,115,"Скорость","speed",1,40," бл/с")
+local flyLine=caption(flying,172,"")
+caption(flying,213,"WASD / джойстик, прыжок — вверх, присед — вниз.")
+caption(flying,245,"На телефоне удерживай + или − для смены высоты.")
+caption(flying,277,"Локальная физика с проверкой столкновений.")
+caption(flying,317,"Сервер может скорректировать положение персонажа.")
 toggleRow(auctions,12,"Auction Helper","auction")
 local price=btn(auctions,18,57,472,34,"",function() app.unit=not app.unit refresh() end)
 for i,row in ipairs(cfg.filters) do
@@ -6207,13 +6280,13 @@ table.insert(paints,function()
     local n=0
     for _,on in pairs(market.filters) do if on then n+=1 end end
     summary.Text="Выбрано  "..n.." из "..#cfg.filters
-    aimLine.Text=app.aim and app.aimState or "G • наведение     J • Focus     RightShift • меню"
+    aimLine.Text=app.aim and app.aimState or "G • Aura 360°     Друзья исключены"
     scanLine.Text=app.scanState or "Поиск только по загруженным чанкам"
     paint(start,not farm.on) start.Text=farm.on and "Стоп   [H]" or "Начать поиск"
     farmLine.Text=farm.on and mine.status or farm.note or "Готов к запуску"
     totals.Text="Сломано  "..(farm.total or 0).."       Подобрано  "..(farm.picked or 0)
-    fly.Text=flight.active() and "Fly • приземлиться" or "Fly • взлететь"
-    flyLine.Text=flight.allowed() and flight.note or "Fly недоступен в текущем режиме мира"
+    fly.Text=flight.on and "Fly  ·  выключить" or "Fly  ·  включить"
+    flyLine.Text=flight.note
     price.Text=app.unit and "Сравнивать за штуку" or "Сравнивать за лот"
     marketLine.Text=market.status
 end)
@@ -6331,9 +6404,9 @@ local function updatePlayers(cam,localPos,now)
             local _,root,head,hp,cap=target(p)
             if root then
                 local dist=(root.Position-localPos).Magnitude/B
-                if dist<=app.range then
+                if dist<=max(app.range,app.chase) then
                     requestStatus(p,now)
-                    if app.players and shown<cfg.maxPlayers then
+                    if app.players and dist<=app.range and shown<cfg.maxPlayers then
                         drawPlayer(cam,p,root,head,hp,cap,dist,now)
                         shown+=1
                     end
@@ -6346,26 +6419,42 @@ end
 local function safe()
     if not live or not focused or not screen.Enabled or panel.Visible or GS.MenuIsOpen or Input:GetFocusedTextBox()
         or not app.aim or (me:GetAttribute("OC_CameraMode") or 0)~=cfg.first then return false end
-    if not active.ready or not active.input or not active.state or not active.look then return false end
+    if not active.ready or not client.verified or not active.input or not active.state or not active.look
+        or active.api~=api or active.api.Seed~=active.seed or active.api.Dimension~=active.dim then return false end
     local st=active.state
     if not st.AimRay or not st.IsMenuOpen or not st.GameInputBlocked or st.IsMenuOpen() or st.GameInputBlocked() then return false end
     if active.input.SecondaryDown or active.input.WandActive then return false end
     return not mine.on and not opt.meal
 end
-local sent,owner
+local aura={nextPress=0,nextPick=0}
+function aura.brake()
+    local h=aura.walk
+    aura.walk=nil
+    if h and h.Parent then h:Move(Vector3.zero,false) end
+    local input=aura.sprint
+    aura.sprint=nil
+    if input and input.SprintHeld==true then input.SprintHeld=aura.beforeSprint end
+end
+function aura.resetDelta()
+    if aura.owner and aura.owner.TouchLookDelta==ui.auraDelta then aura.owner.TouchLookDelta=Vector2.zero end
+    aura.owner,ui.auraDelta=nil,nil
+end
 dropAim=function()
-    if sent and owner and owner.TouchLookDelta==sent then owner.TouchLookDelta=Vector2.zero end
-    sent,owner,lock=nil,nil,nil
+    if ui.auraFree and ui.endAuraView then ui.endAuraView() end
+    lock,aura.model,aura.localChar,ui.auraFree=nil,nil,nil,false
+    aura.resetDelta()
+    aura.brake()
 end
 local function aimPoint(eye,p,now)
     if not allowed(friends[p],now) then return end
     local ch,root,head,hp=target(p)
     if not ch or not hp or hp<=0 then return end
-    local pt=head.Position*.72+root.Position*.28
-    local d=pt-eye
-    if not validPos(pt) or d.Magnitude<.01 or d.Magnitude>app.range*B then return end
-    return pt,ch
+    local pt=head.Position*.65+root.Position*.35
+    local d=(pt-eye).Magnitude
+    if not validPos(pt) or not finite(d) or d<.01 or d>app.chase*B then return end
+    return pt,ch,root,d
 end
+
 local function clearRay(eye,pt)
     local a=active.api
     if not a then return false end
@@ -6390,73 +6479,157 @@ local function clearRay(eye,pt)
     end
     return false
 end
-local function approach(dt)
-    if not app.aim then return end
-    if active.ready and (not active.input or not active.look or not active.state) then
-        dropAim() app.aimState="Нет данных камеры или ввода" return
-    end
-    if dt<=0 or dt>.18 or not safe() then
-        dropAim()
-        app.aimState=active.ready and "Пауза • меню или добыча" or "Жду данные OpenCraft"
-        return
-    end
-    local c=me.Character
-    local self=c and c:FindFirstChild("HumanoidRootPart")
-    local hum=c and c:FindFirstChildOfClass("Humanoid")
-    if not self or not hum or hum.Health<=0 then dropAim() return end
-    local st,inp,look=active.state,active.input,active.look
-    local eye,forward=st.AimRay()
-    if not validPos(eye) or not validPos(forward) or (eye-self.Position).Magnitude>B*2 or math.abs(forward.Magnitude-1)>.02 then
-        dropAim() return
-    end
-    local now=os.clock()
-    local point,model
+-- Retain a visible opponent while chasing. No angular filter and no forced
+-- facing packets: OpenCraft moves its own view via the usual look input.
+function aura.pick(eye,now)
     if lock then
-        point,model=aimPoint(eye,lock,now)
-        if not point or not score(eye,forward,point,app.range,app.fov) or not clearRay(eye,point) then dropAim() end
+        local point,ch,root=aimPoint(eye,lock,now)
+        if point and ch==aura.model and clearRay(eye,point) then return point,root end
+        aura.brake()
+        lock,aura.model=nil,nil
+        aura.nextPick=0
     end
-    if not lock then
-        local order={}
-        for _,p in ipairs(list) do
-            local q,ch=aimPoint(eye,p,now)
-            if q then
-                local s=score(eye,forward,q,app.range,app.fov)
-                if s then order[#order+1]={s=s,p=p,point=q,ch=ch} end
-            end
-        end
-        table.sort(order,function(a,b)return a.s<b.s end)
-        for i=1,min(#order,10) do
-            local a=order[i]
-            if clearRay(eye,a.point) then lock,point,model=a.p,a.point,a.ch break end
+    if now<aura.nextPick then return end
+    aura.nextPick=now+.09
+    local order={}
+    for _,p in ipairs(list) do
+        local pt,ch,root,d=aimPoint(eye,p,now)
+        if pt then order[#order+1]={point=pt,p=p,ch=ch,root=root,d=d} end
+    end
+    table.sort(order,function(a,b)
+        if a.d==b.d then return a.p.UserId<b.p.UserId end
+        return a.d<b.d
+    end)
+    for i=1,min(#order,cfg.maxPlayers) do
+        local c=order[i]
+        if clearRay(eye,c.point) then
+            lock,aura.model,aura.localChar=c.p,c.ch,me.Character
+            return c.point,c.root
         end
     end
-    if not lock then app.aimState="Нет видимой цели в угле" return end
-    local fresh,ch=aimPoint(eye,lock,os.clock())
-    if not fresh or ch~=model or not safe() or not clearRay(eye,fresh) then dropAim() return end
-    app.aimState="Цель • "..lock.Name
-    if not inp.TouchLookDelta or inp.TouchLookDelta.Magnitude>.01 then return end
-    local yaw,dp,pitch=angles(forward,fresh-eye,dt)
+end
+function aura.follow(hum,root,other,input)
+    if not app.follow or hum.SeatPart then aura.brake() return end
+    local d=other.Position-root.Position
+    local flat=Vector3.new(d.X,0,d.Z)
+    if flat.Magnitude<=B*1.65 then aura.brake() return end
+    local move=flat.Unit
+    local nextPos=(root.Position+move*B*.75)/B
+    local x,y,z=floor(nextPos.X),floor(nextPos.Y),floor(nextPos.Z)
+    local a=active.api
+    if not a.IsLoaded(x,z) then aura.brake() return end
+    if not flight.on then
+        local floorFound=false
+        for n=0,3 do
+            local id=a.GetBlock(x,y-n,z)
+            if not finite(id) or id==Build.lava then aura.brake() return end
+            if id~=Build.air and active.reg.IsSolid(id) then floorFound=true break end
+        end
+        if not floorFound then aura.brake() return end
+    end
+    if aura.walk and aura.walk~=hum then aura.brake() end
+    if not aura.sprint and input.SprintHeld==false then
+        aura.sprint,aura.beforeSprint=input,input.SprintHeld
+        input.SprintHeld=true
+    end
+    aura.walk=hum
+    hum:Move(move*clamp((flat.Magnitude/B-1.6)*1.6,.15,1),false)
+end
+function aura.steer(inp,look,settings,forward,delta,dt)
+    local yaw,dp,pitch=angles(forward,delta,dt)
     if math.abs(yaw)+math.abs(dp)<.0008 then return end
-    local s=st.Settings or {}
-    local m=look.Mul(s.lookTouchMul)
+    local m=look.Mul(settings.lookTouchMul)
     if not finite(m) or m<=0 then return end
-    local dx,dy=-math.deg(yaw)/m,-math.deg(dp)/m
+    local sy=(settings.invertMouseY and -1 or 1)*(active.invert or 1)
+    local dx=-math.deg(yaw)/m*(settings.invertMouseX and -1 or 1)
+    local dy=-math.deg(dp)/m*sy
     local ux,uy=look.TouchDegrees(1,dy>=0 and 1 or -1,pitch)
     if not finite(ux) or ux<=0 or not finite(uy) or math.abs(uy)<.001 then return end
-    local sy=(s.invertMouseY and -1 or 1)*(active.invert or 1)
-    sent=Vector2.new(dx/ux*(s.invertMouseX and -1 or 1),dy/math.abs(uy)*sy)
-    owner=inp
-    inp.TouchLookDelta=sent
+    aura.owner=inp
+    ui.auraDelta=Vector2.new(dx/ux,dy/math.abs(uy))
+    inp.TouchLookDelta=ui.auraDelta
 end
+local function approach(dt)
+    aura.resetDelta()
+    if not app.aim then return end
+    if dt<=0 or dt>.18 or not safe() then
+        dropAim()
+        app.aimState=active.ready and "Пауза  ·  F5, меню или добыча" or "Жду данные OpenCraft"
+        return
+    end
+    local ch=me.Character
+    local root=ch and ch:FindFirstChild("HumanoidRootPart")
+    local hum=ch and ch:FindFirstChildOfClass("Humanoid")
+    local st,inp,look=active.state,active.input,active.look
+    local c=client.constants
+    if not (c and c.COMBAT_REACH_BLOCKS==cfg.combatReach and c.PVP_MIN_ATTACK_INTERVAL==cfg.attackInterval
+        and st.AttackCharge and inp.PrimaryPressed and inp.PrimaryReleased and inp.TouchLookDelta and look.TouchDegrees and look.Mul) then
+        dropAim() app.aimState="Несовместимый ввод или версия" return
+    end
+    if not root or not hum or hum.Health<=0 or inp.PrimaryDown or (aura.localChar and aura.localChar~=ch) then
+        dropAim() app.aimState="Пауза  ·  персонаж или ручной ввод" return
+    end
+    local eye,forward=st.AimRay()
+    if not validPos(eye) or not validPos(forward) or (eye-root.Position).Magnitude>B*2 or math.abs(forward.Magnitude-1)>.02 then
+        dropAim() app.aimState="Жду луч прицела" return
+    end
+    local now=os.clock()
+    local point,other=aura.pick(eye,now)
+    if not point then dropAim() app.aimState="Нет видимой цели  ·  "..app.chase.." бл." return end
+    if not safe() or me.Character~=ch or lock.Character~=aura.model then dropAim() return end
+    ui.auraFree=app.silent
+    if ui.auraFree then opt.capture() end
+    aura.follow(hum,root,other,inp)
+    app.aimState="Цель  ·  "..lock.Name
+    if app.silent or inp.TouchLookDelta.Magnitude<=.01 then
+        aura.steer(inp,look,st.Settings or {},forward,point-eye,dt)
+    end
+end
+-- Camera + 1 consumes look input. Re-read the actual ray afterwards. The
+-- ordinary PrimaryPressed handler performs its own entity pick and cooldown.
+function aura.press()
+    if not lock or not safe() then return end
+    local now=os.clock()
+    if now<aura.nextPress then return end
+    local st,inp=active.state,active.input
+    local char=me.Character
+    local root=char and char:FindFirstChild("HumanoidRootPart")
+    local hum=char and char:FindFirstChildOfClass("Humanoid")
+    if char~=aura.localChar or not root or not hum or hum.Health<=0 or inp.PrimaryDown then return end
+    local eye,dir=st.AimRay()
+    if not validPos(eye) or not validPos(dir) or (eye-root.Position).Magnitude>B*2 or math.abs(dir.Magnitude-1)>.02 then return end
+    local point,ch,_,distance=aimPoint(eye,lock,now)
+    if not point or ch~=aura.model or distance>B*cfg.combatReach then return end
+    local delta=point-eye
+    local along=delta:Dot(dir)
+    if along<=0 or (delta-dir*along).Magnitude>B*.14 or not clearRay(eye,point) then return end
+    local charge=st.AttackCharge()
+    if charge~=nil and (not finite(charge) or charge<.99 or charge>1) then return end
+    if not safe() or inp~=client.input or st~=client.state or lock.Character~=ch or not allowed(friends[lock],now)
+        or inp.PrimaryDown or not live or not app.aim then return end
+    aura.nextPress=now+cfg.attackInterval
+    local previous=inp.PrimarySource
+    inp.PrimarySource="mouse"
+    inp.PrimaryDown=true
+    local ok,err=pcall(function() inp.PrimaryPressed:Fire() end)
+    if inp.PrimarySource=="mouse" then
+        inp.PrimaryDown=false
+        inp.PrimarySource=previous
+        local released,why=pcall(function() inp.PrimaryReleased:Fire() end)
+        if not released then error(why) end
+    end
+    if not ok then error(err) end
+end
+
 local markers,traces,anchor={},{},nil
 local visible,tags,labels={},{},{}
 local cells,jobs,index={}, {},1
 local nextBuild,nextShow,stamp,edit=0,0,0,nil
-local mobs={}
+local mobs,tiles={},{}
 local function hideBlocks()
-    for _,m in ipairs(markers) do m.Visible=false end
-    for _,t in ipairs(traces) do t.Visible=false end
-    for _,t in ipairs(tags) do t.Visible=false end
+    for _,pool in ipairs({markers,traces,tags,tiles}) do
+        for _,item in ipairs(pool) do item.Visible=false end
+    end
     visible,labels={},{}
 end
 resetBlocks=function()
@@ -6465,8 +6638,9 @@ resetBlocks=function()
     nextBuild,nextShow,stamp=0,0,0
     farm.candidates={} farm.scanned=false
     hideBlocks()
-    app.scanState=nil
+    app.scanState,app.origin,app.names,app.namesUntil=nil,nil,nil,nil
 end
+
 local function receive(data)
     if not live or type(data)~="table" or not client.state or
         (data.dimension~=nil and data.dimension~=client.state.Dimension) then return end
@@ -6505,149 +6679,226 @@ local function modelNames()
     end
     return result
 end
+-- One queue for the entire loaded vertical column. Radius is measured from
+-- block centers in XZ; AutoFarm retains its own 3D eligibility check.
 local function gap(cell,v) return max(0,cell+.5-v,v-cell-S+.5) end
+local function baseMatch(chests)
+    return chests>=cfg.baseMin
+end
+local function invalidate(j)
+    j.work,j.hits,j.surface,j.base,j.stamp=nil,nil,nil,false,-1
+end
 local function plan(pos)
     local a=active.api
     if not edit and a.BlockChanged and a.BlockChanged.Connect then
         edit=a.BlockChanged:Connect(function(x,y,z)
-            if not finite(x) or not finite(y) or not finite(z) then return end
-            local j=cells[key3(floor(x/S),floor(y/S),floor(z/S))]
+            if not finite(x) or not finite(y) or not finite(z) or active.api~=a then return end
+            local j=cells[key3(floor(x/S),0,floor(z/S))]
             if j then
-                j.dirty=true
-                if not j.partial then j.stamp=-2 end
-                nextBuild=min(nextBuild,os.clock()+.08)
+                -- Keep validated markers until the replacement column is complete.
+                j.work,j.stamp=nil,-1
+                nextBuild=min(nextBuild,os.clock()+.05)
+                nextShow=0
             end
             if a.GetBlock(x,y,z)~=active.reg.ID.MobSpawner then mobs[key3(x,y,z)]=nil end
         end)
     end
-    local x,y,z=pos.X/B,pos.Y/B,pos.Z/B
-    local r=app.blockRange
-    local fresh,q={},{}
-    local columns,total=0,0
+    local x,z,r=pos.X/B,pos.Z/B,app.blockRange
+    local fresh,q,total={}, {},0
     for cx=floor((x-r)/S),floor((x+r)/S) do
         for cz=floor((z-r)/S),floor((z+r)/S) do
             local x0,z0=cx*S,cz*S
-            local dist=gap(x0,x)^2+gap(z0,z)^2
-            if dist>r*r then continue end
+            local d=gap(x0,x)^2+gap(z0,z)^2
+            if d>r*r then continue end
             total+=1
             if not a.IsLoaded(x0,z0) then continue end
             local buf=a.ChunkBuffer and a.ChunkBuffer(cx,cz)
             local h=height(buf)
-            if buf~=nil and not h then continue end
-            columns+=1
-            local limit=math.sqrt(r*r-dist)
-            local top=h or (a.WorldTall and Build.tallHeight or Build.shortHeight)
-            for cy=max(0,floor((y-limit)/S)),min(top/S-1,floor((y+limit)/S)) do
-                local id=key3(cx,cy,cz)
-                local j=cells[id]
-                if not j or j.h~=h then j={x=x0,y=cy*S,z=z0,ids=active.map,stamp=-1,h=h} end
-                j.d=dist+gap(cy*S,y)^2
-                if j.d<=r*r then
-                    fresh[id]=j
-                    q[#q+1]=j
-                end
+            if not h then
+                if buf~=nil or type(a.WorldTall)~="boolean" then continue end
+                h=a.WorldTall and Build.tallHeight or Build.shortHeight
+            end
+            local key=key3(cx,0,cz)
+            local j=cells[key]
+            if not j or j.h~=h or j.buf~=buf then
+                j={x=x0,z=z0,h=h,buf=buf,stamp=0,key=key}
+            end
+            j.d=d
+            fresh[key]=j
+            q[#q+1]=j
+        end
+    end
+    table.sort(q,function(l,r)
+        if l.stamp~=r.stamp then return l.stamp<r.stamp end
+        if (l.work~=nil)~=(r.work~=nil) then return l.work~=nil end
+        if l.d~=r.d then return l.d<r.d end
+        return l.key<r.key
+    end)
+    cells,jobs,index=fresh,q,1
+    app.coverage=#q.."/"..total
+end
+
+-- Merge adjacent surface voxels into horizontal rectangles, never span a drop.
+local function rectangles(top)
+    local out={}
+    for z=0,S-1 do
+        for x=0,S-1 do
+            local i=z*S+x+1
+            local y=top[i]
+            if not y then continue end
+            local w,d=1,1
+            while x+w<S and top[i+w]==y do w+=1 end
+            while z+d<S do
+                local same=true
+                for off=0,w-1 do if top[i+d*S+off]~=y then same=false break end end
+                if not same then break end
+                d+=1
+            end
+            for dz=0,d-1 do for dx=0,w-1 do top[i+dz*S+dx]=nil end end
+            out[#out+1]={x=x+w*.5,y=y,z=z+d*.5,w=w,d=d}
+        end
+    end
+    return out
+end
+local function readColumn(j,a,map)
+    if not a.IsLoaded(j.x,j.z) or (a.ChunkBuffer and a.ChunkBuffer(j.x/S,j.z/S)~=j.buf) then
+        invalidate(j) return true
+    end
+    local p=j.work
+    if not p then
+        p={index=0,out={},count=0,top=table.create(LAYER)}
+        j.work=p
+    end
+    local buf=j.buf
+    local finish=min(j.h*LAYER,p.index+(buf and 4096 or 256))
+    local band,read=bit32.band,buffer.readu16
+    local mask,bytes=cfg.mask,cfg.bytes
+    for i=p.index,finish-1 do
+        local id
+        if buf then id=band(read(buf,i*bytes),mask)
+        else
+            id=a.GetBlock(j.x+i%S,floor(i/LAYER),j.z+floor(i/S)%S)
+            if not finite(id) or id<0 or id>mask then invalidate(j) return true end
+        end
+        if id==Build.air then continue end
+        p.top[i%LAYER+1]=floor(i/LAYER)+1
+        local k=map[id]
+        if not k then continue end
+        local x,y,z=j.x+i%S,floor(i/LAYER),j.z+floor(i/S)%S
+        if id==active.reg.ID.Chest then p.count+=1 end
+        local last=p.out[#p.out]
+        if k==6 and last and last.id==id and last.y==y and last.z==z and last.x+last.len==x then
+            last.len+=1
+        else
+            p.out[#p.out+1]={id=id,k=k,x=x,y=y,z=z,len=1}
+        end
+    end
+    p.index=finish
+    if finish<j.h*LAYER then return false end
+    j.hits=p.out
+    j.base=baseMatch(p.count)
+    j.surface=j.base and rectangles(p.top) or nil
+    j.work=nil
+    return true
+end
+local function confirmed(j,a)
+    local ordinary=0
+    for _,h in ipairs(j.hits) do
+        if h.id==active.reg.ID.Chest then
+            if (not a.IsPending or not a.IsPending(h.x,h.y,h.z)) and a.GetBlock(h.x,h.y,h.z)==h.id then
+                ordinary+=1
+                if baseMatch(ordinary) then return true end
             end
         end
     end
-    table.sort(q,function(a,b)
-        if a.stamp==b.stamp then return a.d<b.d end
-        return a.stamp<b.stamp
-    end)
-    cells,jobs,index=fresh,q,1
-    app.coverage=columns.."/"..total
+    return false
 end
-local function readSection(j,a)
-    if not a.IsLoaded(j.x,j.z) then j.hits=nil return true end
-    if j.h then
-        local buf=a.ChunkBuffer(j.x/S,j.z/S)
-        if not sampleColumn(buf,j) then j.hits=nil end
-        return true
+local function mark(pool,n,pos,size,color,alpha,depth)
+    local w=pool[n]
+    if not w then
+        w=new("BoxHandleAdornment",anchor,{Name=pool==tiles and "BaseChunk" or "Focus",
+            AlwaysOnTop=true,ZIndex=depth,Adornee=anchor,Transparency=alpha})
+        pool[n]=w
     end
-    local p=j.partial or {index=0,out={}}
-    j.partial=p
-    for i=p.index,min(S*S*S-1,p.index+255) do
-        local x,y,z=j.x+i%S,j.y+floor(i/(S*S)),j.z+floor(i/S)%S
-        local id=a.GetBlock(x,y,z)
-        local k=j.ids[id]
-        if k then p.out[#p.out+1]={id=id,k=k,x=x,y=y,z=z} end
-        p.index=i+1
-    end
-    if p.index<S*S*S then return false end
-    j.hits=p.out j.partial=nil
-    return true
-end
--- First reserve a place in every occupied section. Fill spare places by
--- distance. A solid wall near the player cannot consume the entire budget.
-local function selectSections(list,cap)
-    if #list<=cap then return list end
-    local used,out,extra={}, {},{}
-    for _,h in ipairs(list) do
-        local bucket=used[h.section] and extra or out
-        used[h.section]=true
-        table.insert(bucket,h)
-    end
-    if #out>cap then
-        local spread={}
-        for i=0,cap-1 do spread[i+1]=out[1+math.round(i*(#out-1)/(cap-1))] end
-        return spread
-    end
-    for i=1,min(#extra,cap-#out) do out[#out+1]=extra[i] end
-    return out
+    w.Size=size w.Color3=color w.CFrame=anchor.CFrame:ToObjectSpace(CFrame.new(pos)) w.Visible=true
 end
 local function scan(now,pos)
-    if not app.blocks and not farm.on then return end
     if not active.ready or not active.map or not next(active.map) then
         hideBlocks() farm.scanned=false farm.candidates={} app.scanState="Жду мир и реестр" return
     end
     local a=active.api
-    if now>=nextBuild or app.lastRange~=app.blockRange or not app.origin or (pos-app.origin).Magnitude>B*4 then
-        app.lastRange=app.blockRange app.origin=pos
-        plan(pos) nextBuild=now+.65 nextShow=0
+    if app.baseChunk and not finite(active.reg.ID.Chest) then
+        app.scanState="Base Chunk • нет ID сундуков"
+        if not app.blocks and not farm.on then hideBlocks() return end
+    end
+    local x,y,z=pos.X/B,pos.Y/B,pos.Z/B
+    local r=app.blockRange
+    local shift=not app.origin or (pos.X-app.origin.X)^2+(pos.Z-app.origin.Z)^2>=(B*3)^2
+    if now>=nextBuild or app.lastRange~=r or shift then
+        app.lastRange=r app.origin=pos
+        plan(pos) nextBuild=now+.55 nextShow=0
     end
     local t=os.clock()
-    for _=1,18 do
+    for _=1,cfg.scanSlices do
         local j=jobs[index]
         if not j then break end
-        if readSection(j,a) then
-            stamp+=1 j.stamp=stamp j.dirty=false index+=1
+        if readColumn(j,a,active.map) then
+            stamp+=1 j.stamp=stamp index+=1
         end
-        if os.clock()-t>.0019 then break end
+        if os.clock()-t>cfg.scanBudget then break end
     end
     if now<nextShow then return end
-    nextShow=now+.18
-    local x,y,z=pos.X/B,pos.Y/B,pos.Z/B
+    nextShow=now+.13
+    if not anchor or not anchor.Parent then
+        anchor=new("Part",workspace,{Anchored=true,Name="LucidFocusOrigin",CanQuery=false,CanCollide=false,CanTouch=false,
+            CastShadow=false,Transparency=1,Size=Vector3.one,CFrame=CFrame.new(pos)})
+        markers,tiles={},{}
+    elseif (anchor.Position-pos).Magnitude>128 then anchor.CFrame=CFrame.new(pos) end
     local groups={}
     for i=1,#kinds do groups[i]={} end
     local samples,nearMissing=0,false
     local candidates={}
-    for section,j in pairs(cells) do
-        if not j.hits or not a.IsLoaded(j.x,j.z) then
+    local tileCount,baseCount=0,0
+    for _,j in ipairs(jobs) do
+        if not j.hits or not a.IsLoaded(j.x,j.z) or (a.ChunkBuffer and a.ChunkBuffer(j.x/S,j.z/S)~=j.buf) then
             if j.d<=32^2 then nearMissing=true end
             continue
         end
         samples+=1
+        if app.baseChunk and j.base and confirmed(j,a) then
+            baseCount+=1
+            for _,tile in ipairs(j.surface) do
+                if tileCount>=cfg.markerLimit then break end
+                tileCount+=1
+                mark(tiles,tileCount,Vector3.new(j.x+tile.x,tile.y+.028,j.z+tile.z)*B,
+                    Vector3.new(tile.w,.045,tile.d)*B,swatches[1],.58,2)
+            end
+        end
+        if not app.blocks and not farm.on then continue end
         for _,h in ipairs(j.hits) do
-            local d=(h.x+.5-x)^2+(h.y+.5-y)^2+(h.z+.5-z)^2
-            if d<=app.blockRange^2 then
-                if farm.on and h.id==farm.id then table.insert(candidates,h) end
+            local dz=(h.z+.5-z)^2
+            if dz>r*r then continue end
+            local left,right=h.x,h.x+h.len-1
+            if h.len>1 then
+                local reach=math.sqrt(r*r-dz)
+                left=max(left,math.ceil(x-reach-.5)) right=min(right,floor(x+reach-.5))
+                if left>right then continue end
+            end
+            local d=((left+right+1)*.5-x)^2+dz
+            if d<=r*r then
+                if farm.on and h.id==farm.id and d+(h.y+.5-y)^2<=r*r then table.insert(candidates,h) end
                 if app.blocks and kinds[h.k].on then
-                    h.dist=d h.section=section
+                    h.dist,h.left,h.right=d,left,right
                     table.insert(groups[h.k],h)
                 end
             end
         end
     end
+    for i=tileCount+1,#tiles do tiles[i].Visible=false end
     farm.candidates=candidates
     farm.scanned=samples>0 and not nearMissing
-    if not app.blocks then hideBlocks() return end
-    if not anchor or not anchor.Parent then
-        anchor=new("Part",workspace,{Anchored=true,Name="LucidFocusOrigin",CanQuery=false,CanCollide=false,CanTouch=false,
-            CastShadow=false,Transparency=1,Size=Vector3.one,CFrame=CFrame.new(pos)})
-        markers={}
-    elseif (anchor.Position-pos).Magnitude>128 then anchor.CFrame=CFrame.new(pos) end
     local count,found=0,0
     visible,labels={},{}
-    local modelMap
     for i,group in ipairs(groups) do
         local used=0
         found+=#group
@@ -6657,36 +6908,36 @@ local function scan(now,pos)
             if l.y~=r.y then return l.y<r.y end
             return l.z<r.z
         end)
-        for _,h in ipairs(selectSections(group,cfg.perType)) do
-            if (not a.IsPending or not a.IsPending(h.x,h.y,h.z)) and a.GetBlock(h.x,h.y,h.z)==h.id then
-                count+=1
-                local w=markers[count]
-                if not w then
-                    w=new("BoxHandleAdornment",anchor,{Name="Focus",AlwaysOnTop=true,ZIndex=4,Adornee=anchor,
-                        Size=Vector3.one*(B*.97),Transparency=.42})
-                    markers[count]=w
-                end
-                local v=Vector3.new((h.x+.5)*B,(h.y+.5)*B,(h.z+.5)*B)
-                w.CFrame=anchor.CFrame:ToObjectSpace(CFrame.new(v))
-                w.Color3=swatches[kinds[i].color] w.Visible=true
-                if kinds[i].trace and used<cfg.maxTraces then
-                    used+=1 table.insert(visible,{pos=v,k=i})
-                end
-                local s=""
-                if i==1 then
-                    local id=key3(h.x,h.y,h.z)
-                    if not mobs[id] then modelMap=modelMap or modelNames() end
-                    s=mobs[id] or modelMap[id] or "?"
-                    s=s:gsub("_"," ")
-                end
-                if app.distances then s..=(i==1 and "  " or "")..math.round(math.sqrt(h.dist)).." бл." end
-                if #s>0 then table.insert(labels,{pos=v,k=i,text=s}) end
+        for _,h in ipairs(group) do
+            if count>=cfg.markerLimit then break end
+            local valid=true
+            for bx=h.left,h.right do
+                if (a.IsPending and a.IsPending(bx,h.y,h.z)) or a.GetBlock(bx,h.y,h.z)~=h.id then valid=false break end
             end
+            if not valid then continue end
+            count+=1
+            local v=Vector3.new((h.left+h.right+1)*.5,h.y+.5,h.z+.5)*B
+            mark(markers,count,v,Vector3.new(h.right-h.left+.97,.97,.97)*B,swatches[kinds[i].color],.42,4)
+            if kinds[i].trace and used<cfg.maxTraces then
+                used+=1 table.insert(visible,{pos=v,k=i})
+            end
+            local s=""
+            if i==1 then
+                local id=key3(h.x,h.y,h.z)
+                if not mobs[id] and now>=(app.namesUntil or 0) then
+                    app.names=modelNames() app.namesUntil=now+1.5
+                end
+                s=(mobs[id] or (app.names and app.names[id]) or "?"):gsub("_"," ")
+            end
+            if app.distances then s..=(i==1 and "  " or "")..math.round(math.sqrt(h.dist)).." бл." end
+            if #s>0 then table.insert(labels,{pos=v,k=i,text=s}) end
         end
     end
     for i=count+1,#markers do markers[i].Visible=false end
-    app.scanState="Метки "..count.."/"..found.."   •   Секции "..samples.."/"..#jobs.."   •   Чанки "..app.coverage
+    app.scanState="Базы "..baseCount.."  ·  ESP "..count.."/"..found.."  ·  Проверено "..samples.."  ·  Чанки "..app.coverage
+    if tileCount>=cfg.markerLimit then app.scanState="Лимит поверхности  ·  "..app.scanState end
 end
+
 local function drawLabels(cam)
     local n=0
     local occupied={}
@@ -6750,9 +7001,9 @@ end
 local early,late=name.."_Aim",name.."_Display"
 local teleport=game:GetService("TeleportService")
 local prefKey="Lucid13_"..cfg.place.."_"..cfg.version
-local bools={"players","aim","labels","blocks","distances","auction","unit"}
+local bools={"players","silent","follow","labels","blocks","baseChunk","distances","auction","unit"}
 local function preferences()
-    local t={range=app.range,blockRange=app.blockRange,fov=app.fov,speed=app.speed,oresRadius=radius,
+    local t={range=app.range,blockRange=app.blockRange,chase=app.chase,speed=app.speed,oresRadius=radius,
         oreLimit=limit,alpha=alpha,fast=perf.on,bright=perf.bright==true,enabled=enabled,group=group}
     for _,k in ipairs(bools) do t[k]=app[k] end
     for i,k in ipairs(kinds) do t["b"..i]=k.on t["t"..i]=k.trace t["c"..i]=k.color end
@@ -6783,7 +7034,7 @@ local function restoreSettings()
     end
     for _,k in ipairs(bools) do app[k]=value(k,app[k]) end
     for _,k in ipairs({"range","blockRange"}) do app[k]=value(k,app[k],cfg.lo,cfg.hi) end
-    app.fov=value("fov",app.fov,3,90) app.speed=value("speed",app.speed,1,40)
+    app.chase=value("chase",app.chase,4,32) app.speed=value("speed",app.speed,1,40)
     group=value("group",group,1,3)
     for i,k in ipairs(kinds) do
         k.on=value("b"..i,k.on) k.trace=value("t"..i,k.trace) k.color=value("c"..i,k.color,1,#colors)
@@ -6844,14 +7095,14 @@ end
 ui.stopFocus=function()
     if not live then return end
     live=false
-    Run:UnbindFromRenderStep(early) Run:UnbindFromRenderStep(late)
+    Run:UnbindFromRenderStep(early) Run:UnbindFromRenderStep(late) Run:UnbindFromRenderStep(name.."_Press")
     for _,link in ipairs(links) do link:Disconnect() end
     table.clear(links)
-    dropAim() resetBlocks() flight.restore() market.disconnect()
+    dropAim() resetBlocks() flight.stop() market.disconnect()
     if anchor then anchor:Destroy() end
     display:Destroy()
 end
-connect(Input.WindowFocusReleased,function() focused=false dropAim() end)
+connect(Input.WindowFocusReleased,function() focused=false dropAim() flight.stop("Окно неактивно") end)
 connect(Input.WindowFocused,function() focused=true end)
 connect(GS.MenuOpened,dropAim)
 connect(me.OnTeleport,function() if live then save() end end)
@@ -6865,7 +7116,7 @@ connect(Run.Heartbeat,function()
     if now>=nextSave then nextSave=now+.65 save() end
     if now>=nextAttach then
         nextAttach=now+1
-        if not enabled and (app.aim or app.blocks or app.auction or panel.Visible) then tryResolve(now) end
+        if not enabled and (app.aim or app.players or app.blocks or app.baseChunk or flight.on or app.auction or panel.Visible) then tryResolve(now) end
         attach()
     end
     if now>=nextUI then
@@ -6873,7 +7124,7 @@ connect(Run.Heartbeat,function()
         local ok,err=pcall(market.draw)
         if not ok then market.clear() market.status="Нет данных страницы" if not market.error then warn(err) market.error=true end end
         if panel.Visible and ui.page==7 then refresh() end
-        flight.update()
+        flight.buttons()
     end
     if now<retry then return end
     local ok,err=pcall(function()
@@ -6882,7 +7133,11 @@ connect(Run.Heartbeat,function()
         if not root or not screen.Enabled or not validPos(root.Position) then
             hideBlocks() hidePlayers() dropAim() return
         end
-        if app.blocks or farm.on then scan(now,root.Position) end
+        if app.replan then
+            app.replan=nil
+            if not (app.blocks or app.baseChunk or farm.on) then resetBlocks() else nextBuild,nextShow=0,0 end
+        end
+        if app.blocks or app.baseChunk or farm.on then scan(now,root.Position) end
     end)
     if not ok then
         retry=now+2 resetBlocks() dropAim()
@@ -6892,15 +7147,25 @@ connect(Run.Heartbeat,function()
 end)
 
 
+connect(Run.PreSimulation,function(dt)
+    if not flight.on then return end
+    local ok,err=pcall(flight.step,dt)
+    if not ok then flight.stop("Ошибка полёта • F9") warn("[LUCID Fly] "..tostring(err)) end
+end)
 Run:BindToRenderStep(early,Enum.RenderPriority.Camera.Value-2,function(dt)
     if not live or not app.aim then return end
     local ok,err=pcall(approach,dt)
     if not ok then dropAim() app.aim=false refresh() warn("[LUCID Focus] "..tostring(err)) end
 end)
+Run:BindToRenderStep(name.."_Press",Enum.RenderPriority.Camera.Value+4,function()
+    if not live or not app.aim then return end
+    local ok,err=pcall(aura.press)
+    if not ok then dropAim() app.aim=false refresh() warn("[LUCID Aura] "..tostring(err)) end
+end)
 Run:BindToRenderStep(late,Enum.RenderPriority.Last.Value+2,function()
     if not live then return end
 
-    if not app.aim and not app.players and not app.blocks and not next(widgets) then return end
+    if not app.aim and not app.players and not app.blocks and not app.baseChunk and not next(widgets) then return end
     local cam=workspace.CurrentCamera
     local root=me.Character and me.Character:FindFirstChild("HumanoidRootPart")
     if not cam or not root or not screen.Enabled or not validPos(root.Position) then
