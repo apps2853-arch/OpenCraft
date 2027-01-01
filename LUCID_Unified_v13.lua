@@ -1,5 +1,5 @@
--- LUCID Unified v18 | OpenCraft 0.2.3 | F6: free camera
--- Based on v17, Git blob b81e1c3d175bac2ab595476ce6a5bc19633603f1.
+-- LUCID Unified v19 | OpenCraft 0.2.3 | F6: free camera
+-- Based on v18, Git blob 1572c7b9451d16e9fbb4a2c3e3a9ee1a5f6c2597.
 -- G: Aura, J: Focus. Flight uses local character physics. No server state overrides.
 -- XRay v12 f1fda1f62a1a120726145262255852db47c7f9481f6affe944532a715643d033
 -- Focus 46348fe069fc498747465d4c793bdd1b1e1c06c0d6b5106ac0bdab7ce2b3f67a
@@ -51,6 +51,22 @@ local Build = {
 }
 -- Dump 301fabd0: Constants, ChunkMath, CharacterController.p187, BlockEntities,
 -- ItemRegistry, ui.SmpPanelsModel.AuctionGrid, SmpPanels.p76/p107 and EnchantRules.
+-- Visual bindings from the 0.2.3 dump named above. CameraRig, BodyPose, ArmSwing,
+-- CharacterController p44/p47/p132, OffhandVisuals p11/p13/p39, ThirdPersonArm, ViewmodelArm,
+-- ArmorVisuals.wantedIds, ItemRegistry, ViewmodelPose and ItemModel3D.SpriteGeometry.
+Build.visual={
+    mode="OC_CameraMode",back=1,front=2,distance=4,duration=.30,height="OC_HeightBlocks",
+    roots={{"LowerTorso","Root"},{"HumanoidRootPart","RootJoint"}},
+    shoulders={{"RightUpperArm","RightShoulder"},{"Torso","Right Shoulder"}},
+    gui="OpenCraftViewmodelGui",view="ViewmodelViewport",main="ViewItem",off="ViewItemOff",
+    worldMain="OpenCraftHeldItem",worldOff="OpenCraftOffhandItem",spriteCells=16,
+    arm="ViewArm",realArm="RealViewArm",raise=math.pi/10,
+    armor={"OC_Armor_Head","OC_Armor_Chest","OC_Armor_Legs","OC_Armor_Feet"},
+    right="OC_HeldItem",left="OC_OffhandItem",apple="golden_apple",
+    materials={diamond="Алм",iron="Жел",gold="Зол",golden="Зол",leather="Кож",voidite="Войд",chainmail="Кольч"},
+    slots={"Шлем","Грудь","Ноги","Боты"},
+    swings={"Обычный","Дуга","Резкий","Веер","Раскол","Реверс"},
+    styles={"Оригинал","Бирюза","Аметист","Магма"}}
 Build.focus={place=Build.place,version=Build.version,first=Build.first,block=Build.block,side=Build.side,
     bytes=Build.bytes,mask=Build.mask,heights=Build.heights,range=106,aimSpeed=1080,
     maxPlayers=96,maxTraces=8,blockRadius=96,lo=6,hi=196,-- User settings and per-frame work limits
@@ -484,7 +500,7 @@ local perf={on=true,slow=false,saved={},dt=1/60}
 local sale={on=false,nextCheck=0,note=""}
 local mine={on=false,status="Выключен",avoid={},nextPlan=0}
 local farm={on=false,candidates={},attempts={}}
-local opt={free=true,eat=false,tunnel=true,skin=1,swing=1}
+local opt={free=true,eat=false,tunnel=true,skin=1,swing=1,sword=1,apple=false,totem=false,spin=false,spinRate=270,through=false,boom=Build.visual.distance}
 local ui={page=1,goal=512,zoom=1,follow=false}
 local pointer={focused=true,step=screenName.."_Mouse_"..tostring(os.clock())}
 -- AutoBase. The entering face is fixed once, one voxel beyond the player.
@@ -2137,6 +2153,8 @@ local function initUI()
     do
         local extra=pane(minePage,"Options",1,500,503,302)
         ui.extra=extra
+        local refreshRows={}
+        ui.paintStyle=function() for _,fn in ipairs(refreshRows) do fn() end end
         local function row(i,name,key,options)
             local y=10+(i-1)*55
             label(extra,name,18,y,254,46,17,white)
@@ -2152,13 +2170,14 @@ local function initUI()
                 if key=="tunnel" and opt.explore then cancelRoute("Поиск выключен") end
                 paint()
             end,shade,16)
+            refreshRows[i]=paint
             paint()
         end
         row(1,"Свободная камера","free")
         row(2,"AutoEat • с 50%","eat")
         row(3,"Тоннель для обломков","tunnel")
-        row(4,"Взмах предмета","swing",{"Обычный","Дуга","Резкий"})
-        row(5,"Кирка","skin",{"Оригинал","Бирюза","Аметист","Магма"})
+        row(4,"Взмах предмета","swing",Build.visual.swings)
+        row(5,"Кирка","skin",Build.visual.styles)
         ui.foodLine=label(extra,"",18,278,467,22,14,muted)
     end
 
@@ -2902,6 +2921,8 @@ local function resolve()
     for key,mod in pairs(Build.focus.rules) do client[key]=module(sharedFolder,mod) end
     client.feedback=module(folder,Build.focus.feedback)
     client.pose=module(folder,"ViewmodelPose")
+    client.heldDisplay=module(folder,"HeldDisplay")
+    client.shieldPose=module(folder,"ShieldPose")
     client.verified=versionOK and cm~=nil and cfg.REACH_BLOCKS==Build.reach and reg and reg.ID
         and reg.ID.Lava==Build.lava and reg.ID.Air==Build.air and reg.ID.Water==Build.water
         and Build.known[reg.ID.DiamondOre]=="diamond_ore" and Build.known[reg.ID.DeepslateDiamondOre]=="deepslate_diamond_ore"
@@ -5545,12 +5566,11 @@ do
     local function restore()
         if v.cam and v.cam.Parent and v.cam.CFrame==v.shown then v.cam.CFrame=v.original end
         v.cam,v.shown,v.original=nil,nil,nil
-        if v.item and v.item.Parent then v.item:PivotTo(v.before) end
-        v.item,v.before=nil,nil
+        if v.item and v.item.Parent and v.item:GetPivot()==v.written then v.item:PivotTo(v.before) end
+        v.item,v.before,v.written=nil,nil,nil
     end
     local function remove()
-        if v.model then v.model:Destroy() end
-        v.model,v.style=nil,nil
+        if v.reset then v.reset() end
     end
     function opt.stop()
         restore()
@@ -5600,90 +5620,420 @@ do
         v.yaw-=math.rad(x)*(settings.invertMouseX and -1 or 1)
         v.pitch=clamp(v.pitch-math.rad(y)*(settings.invertMouseY and -1 or 1)*(client.invertY or 1),-1.566,1.566)
     end
-    -- Original flat sprites, combined horizontal runs, one model per style.
-    local palettes={
-        [2]={"152534","23657B","32D4D3","CAFFFA","7A422A","F6AB57"},
-        [3]={"231737","592983","AE68FB","FFE8FF","472754","FFC964"},
-        [4]={"231C2B","873128","FF6538","FFE07C","503033","E4B469"}}
-    local blades={
-        [2]={"0000011111100000","0001134443310000","0013322233311000","0111100116331000","0000001165231000","0000016510123100","0000165100123100","0001651000123100","0016510000013100","0165100000011000"},
-        [3]={"0000011000010000","0000133110131000","0001344331341000","0000112336333100","0000001165234310","0000016510123310","0000165100011100","0001651000001310","0016510000000100","0165100000000000"},
-        [4]={"0001111111100000","0013444343310000","0133222233310000","0121100116331000","0100001165231000","0000016510124310","0000165100124310","0001651000013100","0016510000013100","0165100000001000"}}
-    local function build(view,style)
+    local designs={
+        pick1={
+            "000000000000000000000000","000000001111100000000000","000000115554411000000000",
+            "000001443333344110100000","000014332222233541710000","000141111122222234661000",
+            "001510000011122759410000","000100000000018275341000","000000000000017827251000",
+            "000000000000176682234100","000000000001266112234100","000000000017621001223410",
+            "000000000176610001223410","000000001266100001223510","000000017621000000123510",
+            "000000176610000000123510","000001266100000000134100","000017621000000000134100",
+            "000176610000000000141000","011266100000000001410000","185621000000000015100000",
+            "168510000000000001000000","016810000000000000000000","001100000000000000000000",
+        },
+        pick2={
+            "000000000000000000000000","000000001111100000000000","000000115554411000000000",
+            "000001443333344110100000","000014332222233541710000","000143112222222234661000",
+            "001531001133122759410000","001310000011018275341000","014100000000017827251000",
+            "001000000000176682234100","000000000001266112234100","000000000017621001223410",
+            "000000000176610013223410","000000001266100013223510","000000017621000001223510",
+            "000000176610000001223510","000001266100000000134100","000017621000000000134100",
+            "000176610000000001341000","011266100000000013410000","185621000000000135100000",
+            "168510000000001411000000","016810000000000100000000","001100000000000000000000",
+        },
+        pick3={
+            "000000000000000000000000","000000001111100000000000","000000115554411000000000",
+            "000111443333344110100000","001454332222233541710000","015141111222222234661000",
+            "001510001311122759410000","000100000100138275341000","000000000000147827251000",
+            "000000000000176682234100","000000000001266432234100","000000000017621111223410",
+            "000000000176610001223410","000000001266100001223510","000000017621000013223510",
+            "000000176610000001123510","000001266100000000134100","000017621000000000134100",
+            "000176610000000000141000","011266100000000001451000","185621000000000015141000",
+            "168510000000000001510000","016810000000000000100000","001100000000000000000000",
+        },
+        sword={
+            "000000000000000000001110","000000000000000000015451","000000000000000000154521",
+            "000000000000000001543241","000000000000000015452410","000000000000000154324100",
+            "000000000000001543241000","000000000000015432410000","000001000000154524100000",
+            "000014100001543241000000","000141000015432410000000","001228100154324100000000",
+            "000122811545241000000000","000012235432410000000000","000001333924100000000000",
+            "000000135311000000000000","000001263331000000000000","000017621328101000000000",
+            "000176610122814100000000","011266100012241000000000","185621000001210000000000",
+            "168510000000100000000000","016810000000000000000000","001100000000000000000000",
+        },
+        apple={
+            "000000000000010000000000","000000000000161000011000","000000000001668101144100",
+            "000000000001668114441000","000000000016681344110000","000011111016833311110000",
+            "000188888116861777771000","001888888866618757777100","001888888888888775777100",
+            "001888555588888777577100","018885558888888777757710","018885558888888577777710",
+            "018855588888885757666610","018855588888888577666610","018885888888888777666610",
+            "018887888888888777666610","001888788888888777666100","001777777777777777666100",
+            "001777778888887777666100","000166666666666666661000","000016666661166666610000",
+            "000001666610016666100000","000000111100001111000000","000000000000000000000000",
+        },
+        totem={
+            "000000000000000000000000","000000000000000000000000","000000001111111100000000",
+            "000000016858858610000000","010000165885588561000010","171100166888888661001171",
+            "147711162228822261117741","144477163538835361774441","134544776888888677445431",
+            "133245446888888644542331","132333456888888654333231","013332336888888633233310",
+            "001323336684486633323100","000133326855558623331000","000013236444444632310000",
+            "000001336833338633100000","000000136773377631000000","000000016777777610000000",
+            "000000001777777100000000","000000001777777100000000","000000001777777100000000",
+            "000000001777777100000000","000000000111111000000000","000000000000000000000000",
+        },
+    }
+    local viewCfg=Build.visual
+    local dyes={
+        {"0D1829","19445A","138D99","54E8E3","ECFFFD","693D35","BE7947","FFD68A","FF80B0"},
+        {"18112B","402269","7D42CD","CA85FF","FFF1FF","362143","A96E8B","FFD3A1","64FCFF"},
+        {"240F22","7E1B35","CE383B","FF8754","FFF4BC","3B1A2E","946052","FFCC65","FDE5FF"}}
+    local gold={"271529","13515C","0C958F","4BE6C0","FFFBCB","96382A","E88A29","FFD55A","FF8D4F"}
+    local thickness={1.6,2,2.4,2.8,3,1.8,2.2,2.6,3.2}
+    local function mesh(name,style,side)
+        local pixels=designs[name]
+        local colors=(name=="apple" or name=="totem") and gold or dyes[style-1]
         local m=Instance.new("Model")
-        v.model,v.style=m,style
-        m.Name="LucidFlatPick"
-        local unit=.048
-        local rows=table.clone(blades[style])
-        rows[11],rows[12]="1651000000000000","1510000000000000"
-        for y,line in ipairs(rows) do
-            local i=1
-            while i<=#line do
-                local ch=line:sub(i,i)
-                local j=i+1
-                while j<=#line and line:sub(j,j)==ch do j+=1 end
+        m.Name="Lucid_"..name
+        local u=side/#pixels
+        local runs={}
+        for y,line in ipairs(pixels) do
+            local x=1
+            while x<=#line do
+                local ch=line:sub(x,x)
+                local stop=x+1
+                while stop<=#line and line:sub(stop,stop)==ch do stop+=1 end
                 if ch~="0" then
-                    make("Part",m,{Name="Pixel",Anchored=true,CanCollide=false,CanTouch=false,CanQuery=false,
-                        CastShadow=false,Material=Enum.Material.SmoothPlastic,Color=hex(palettes[style][tonumber(ch)]),
-                        Size=Vector3.new((j-i)*unit,unit,.026),
-                        CFrame=CFrame.new(((i+j-1)*.5-8)*unit,(7-y)*unit,0)})
+                    local key=x..":"..stop..":"..ch
+                    local prior=runs[key]
+                    if prior and prior.bottom==y-1 then
+                        prior.bottom=y
+                    else
+                        local n=tonumber(ch)
+                        prior={bottom=y,top=y,part=make("Part",m,{Name="Facet",Anchored=true,Massless=true,CanCollide=false,
+                            CanQuery=false,CanTouch=false,CastShadow=false,Material=Enum.Material.SmoothPlastic,Color=hex(colors[n])})}
+                        runs[key]=prior
+                    end
+                    local t=prior.top
+                    prior.part.Size=Vector3.new((stop-x)*u,(y-t+1)*u,thickness[tonumber(ch)]*u)
+                    prior.part.CFrame=CFrame.new(((x+stop-2)*.5-#line*.5)*u,(#pixels*.5-(y+t-1)*.5)*u,0)
                 end
-                i=j
+                x=stop
             end
         end
         m.WorldPivot=CFrame.identity
-        m.Parent=view
+        return m
     end
+    local function shape(def)
+        if not def then return end
+        if def.toolType=="pickaxe" then return "pick"..(opt.skin-1),opt.skin end
+        if def.toolType=="sword" then return "sword",opt.sword end
+        if def.key==viewCfg.apple then return "apple",opt.apple and 2 or 1 end
+        if def.key==Build.focus.totemKey then return "totem",opt.totem and 2 or 1 end
+    end
+    local function sideFor(id,third,ch)
+        local held,pose,shield=client.heldDisplay,client.pose,client.shieldPose
+        if not held or not pose or not pose.SPRITE_UNIT then return end
+        local scale
+        if third then
+            if not shield then return end
+            local family=held.Family(id,false,false)
+            if not family then return end
+            scale=held.ThirdScale(family,shield.PlayerPx(ch:GetAttribute(viewCfg.height)))
+        else
+            scale=pose.ScaleFor("tool")*held.FirstScale(id)
+        end
+        local side=viewCfg.spriteCells*pose.SPRITE_UNIT*scale
+        if side==side and side>.05 and side<8*B then return side end
+    end
+    local function release(slot)
+        local rec=v[slot]
+        if not rec then return end
+        v[slot]=nil
+        if rec.added then rec.added:Disconnect() end
+        if rec.model then rec.model:Destroy() end
+        for obj,value in pairs(rec.hidden) do
+            if obj.Parent and obj.LocalTransparencyModifier==1 then obj.LocalTransparencyModifier=value end
+        end
+    end
+    local function cover(rec,obj)
+        if (obj:IsA("BasePart") or obj:IsA("Decal")) and rec.hidden[obj]==nil then
+            rec.hidden[obj]=obj.LocalTransparencyModifier
+            obj.LocalTransparencyModifier=1
+        end
+    end
+    local function skin(slot,source,container,def,id,third,ch)
+        local key,style=shape(def)
+        if not style or style==1 or not source or not source:IsA("Model") or not source.PrimaryPart then
+            release(slot) return
+        end
+        local rec=v[slot]
+        if rec and (rec.source~=source or rec.id~=id or rec.style~=style or rec.model.Parent~=container
+            or rec.height~=ch:GetAttribute(viewCfg.height)) then release(slot) rec=nil end
+        if not rec then
+            local side=sideFor(id,third,ch)
+            if not side then return end
+            local m=mesh(key,style,side)
+            rec={model=m,source=source,id=id,style=style,hidden={},height=ch:GetAttribute(viewCfg.height)}
+            v[slot]=rec
+            m:PivotTo(source:GetPivot())
+            m.Parent=container
+            for _,obj in ipairs(source:GetDescendants()) do cover(rec,obj) end
+            rec.added=source.DescendantAdded:Connect(function(obj) if v[slot]==rec then cover(rec,obj) end end)
+        end
+        for part in pairs(rec.hidden) do
+            if not part.Parent then rec.hidden[part]=nil
+            elseif part.LocalTransparencyModifier~=1 then
+                rec.hidden[part]=part.LocalTransparencyModifier
+                part.LocalTransparencyModifier=1
+            end
+        end
+        return rec.model
+    end
+    local function curve(style,t)
+        if style<=1 or t<=0 or t>=1 then return 0,0,0,0,0,0 end
+        local f=math.sin(math.pi*t)
+        local w=f*f
+        local across=math.sin(2*math.pi*t)*w
+        if style==2 then return -.18*w,-.14*w,-.11*w,-.6*w,0,.64*w end
+        if style==3 then
+            local a=math.sin(w*math.pi*.5)
+            return -.18*a,-.14*a,-.11*a,-.6*a,0,1.05*a
+        end
+        if style==4 then return -.28*w+.17*across,.04*w+.13*across,-.17*w,-.42*w,.7*w,-1.02*w end
+        if style==5 then return -.12*w,.19*across-.08*w,-.29*w,-1.27*w+.31*across,-.22*w,.34*w end
+        return -.21*w,-.035*w+.07*across,-.37*w,-.48*w,.43*across,1.45*across-.14*w
+    end
+    local function phase(now)
+        if not v.started then return 0 end
+        local t=(now-v.started)/viewCfg.duration
+        if t>=1 and t<2 and v.queued then
+            v.started+=viewCfg.duration
+            v.queued=nil
+            t-=1
+        end
+        if t>=1 then v.started,v.queued=nil,nil return 0 end
+        return max(0,t)
+    end
+    local function swingBegin()
+        if opt.swing==1 or panel.Visible or not pointer.focused or not screen.Enabled then return end
+        local now=os.clock()
+        if not v.started or now-v.started>=viewCfg.duration then
+            v.started,v.queued=now,nil
+        elseif now-v.started>=viewCfg.duration*.5 then v.queued=true end
+    end
+    local function trackInput(inp,now)
+        if v.inp~=inp then
+            if v.press then v.press:Disconnect() v.press=nil end
+            v.inp,v.started,v.queued=inp,nil,nil
+            local event=inp and inp.PrimaryPressed
+            if event and event.Connect then v.press=event:Connect(swingBegin) end
+        end
+        if not inp or inp.SecondaryDown or panel.Visible or opt.swing==1 or opt.meal then v.started,v.queued=nil,nil return end
+        if inp.PrimaryDown and (not v.started or now-v.started>=viewCfg.duration) then swingBegin() end
+    end
+    local function resetJoint(rec)
+        local joint=rec and rec.joint
+        if joint and joint.Parent and joint.Transform==rec.shown then joint.Transform=rec.original end
+    end
+    local function undoRig()
+        resetJoint(v.spin) resetJoint(v.arm)
+        v.spin,v.arm=nil,nil
+    end
+    local function poseJoint(ch,paths,rotation,replace)
+        for _,path in ipairs(paths) do
+            local link=ch:FindFirstChild(path[1])
+            local j=link and link:FindFirstChild(path[2])
+            if not j then continue end
+            local pivot
+            if j:IsA("Motor6D") then pivot=j.C0
+            elseif j:IsA("AnimationConstraint") and j.Attachment0 then pivot=j.Attachment0.CFrame end
+            if pivot then
+                local orient=pivot-pivot.Position
+                local orig=j.Transform
+                local basePose=replace and CFrame.new(orig.Position) or orig
+                j.Transform=orient:Inverse()*rotation*orient*basePose
+                return {joint=j,original=orig,shown=j.Transform}
+            end
+        end
+    end
+    local function thirdPerson(mode)
+        return mode==viewCfg.back or mode==viewCfg.front
+    end
+    local function rigStep(dt)
+        undoRig()
+        if not v.third or v.rigFailed or v.owner~=player.Character or not v.owner.Parent or not pointer.focused or not screen.Enabled then return end
+        if opt.spin then
+            v.angle=((v.angle or 0)+math.rad(opt.spinRate)*min(dt,.1))%(2*math.pi)
+            v.spin=poseJoint(v.owner,viewCfg.roots,CFrame.Angles(0,v.angle,0))
+        else v.angle=0 end
+        if v.swingable and opt.swing>1 and v.started then
+            local t=phase(os.clock())
+            if t>0 then
+                local _,_,_,rx,ry,rz=curve(opt.swing,t)
+                local raise=v.empty and 0 or viewCfg.raise
+                v.arm=poseJoint(v.owner,viewCfg.shoulders,CFrame.Angles(raise-rx,ry,rz),true)
+            end
+        end
+    end
+    listen(Run.PreAnimation,undoRig)
+    listen(Run.PreSimulation,function(dt)
+        if alive and (v.third or v.spin or v.arm) then
+            local ok,err=pcall(rigStep,dt)
+            if not ok then
+                undoRig() opt.spin=false v.rigFailed=true
+                warn("[LUCID] Анимация F5 • "..tostring(err))
+            end
+        end
+    end)
+    local function clearWalls(keep)
+        if not v.walls then return end
+        for obj,before in pairs(v.walls) do
+            if not keep or not keep[obj] then
+                if obj.Parent and obj.LocalTransparencyModifier==1 then obj.LocalTransparencyModifier=before end
+                v.walls[obj]=nil
+            end
+        end
+        if not keep then v.walls,v.nextWall=nil,nil end
+    end
+    local function cutaway(cam,ch,eye,root,now)
+        if now<(v.nextWall or 0) then return end
+        v.nextWall=now+1/30
+        local folder=workspace:FindFirstChild(Build.world)
+        if not folder then clearWalls() return end
+        local side=cam.CFrame.RightVector*(B*.35)
+        local obscuring=cam:GetPartsObscuringTarget({eye,root.Position,root.Position+side,root.Position-side,root.Position-Vector3.new(0,B*.7,0)},{ch,cam})
+        local keep={}
+        v.walls=v.walls or {}
+        local function fade(x)
+            keep[x]=true
+            if v.walls[x]==nil then v.walls[x]=x.LocalTransparencyModifier end
+            x.LocalTransparencyModifier=1
+        end
+        for i,p in ipairs(obscuring) do
+            if i>128 then break end
+            if p:IsA("BasePart") and p:IsDescendantOf(folder) then
+                fade(p)
+                for _,obj in ipairs(p:GetChildren()) do if obj:IsA("Decal") then fade(obj) end end
+            end
+        end
+        clearWalls(keep)
+    end
+    local function cameraPose(cam,ch,mode,now)
+        local third=thirdPerson(mode)
+        local independent=v.yaw and v.camera==cam and free()
+        if not (third and opt.through) then clearWalls() end
+        if not independent and not (third and opt.through) then return end
+        local original=cam.CFrame
+        local rot=independent and CFrame.Angles(0,v.yaw,0)*CFrame.Angles(v.pitch,0,0) or original-original.Position
+        local point=original.Position
+        local root,eye
+        if third then
+            root=ch:FindFirstChild("HumanoidRootPart")
+            local head=ch:FindFirstChild("Head")
+            if not root or not head then clearWalls() return end
+            eye=head.Position
+            if client.state and client.state.AimRay then
+                local from=client.state.AimRay()
+                if typeof(from)=="Vector3" and (from-eye).Magnitude<B*.8 then eye=from end
+            end
+            local distance=opt.through and opt.boom*B or (original.Position-eye).Magnitude
+            point=eye-rot.LookVector*distance
+        end
+        v.cam,v.original=cam,original
+        cam.CFrame=CFrame.new(point)*rot
+        v.shown=cam.CFrame
+        if third and opt.through then cutaway(cam,ch,eye,root,now) end
+    end
+    local function resetPresentation()
+        release("main") release("off") clearWalls() undoRig()
+        v.owner,v.third,v.started,v.lastId,v.angle=nil,false,nil,nil,0
+        if v.press then v.press:Disconnect() v.press=nil end
+        v.inp,v.queued,v.armSource,v.rest=nil,nil,nil,nil
+    end
+    v.reset=resetPresentation
     local function present(dt)
-        local c=workspace.CurrentCamera
-        if v.yaw and v.camera==c and c and free() then
-            v.cam,v.original=c,c.CFrame
-            c.CFrame=CFrame.new(v.original.Position)*CFrame.Angles(0,v.yaw,0)*CFrame.Angles(v.pitch,0,0)
-            v.shown=c.CFrame
+        local cam=workspace.CurrentCamera
+        local ch=player.Character
+        local hum=ch and ch:FindFirstChildOfClass("Humanoid")
+        local mode=player:GetAttribute(viewCfg.mode) or Build.first
+        if not cam or not ch or not ch.Parent or not hum or hum.Health<=0 or not screen.Enabled or not pointer.focused
+            or ui.freeCamActive or not client.verified then resetPresentation() return end
+        if mode~=Build.first and not thirdPerson(mode) then resetPresentation() return end
+        if v.owner~=ch or v.mode~=mode then
+            resetPresentation()
+            v.owner,v.mode=ch,mode
+            if v.lastCameraMode and v.lastCameraMode~=mode then ui.endAuraView() end
+            v.lastCameraMode=mode
         end
+        local now=os.clock()
+        cameraPose(cam,ch,mode,now)
+        local third=thirdPerson(mode)
+        v.third=third and not v.rigFailed
         local st,inp=client.state,client.input
-        if (opt.skin==1 and opt.swing==1) or not st or not inp or not st.GetHeldStack or not client.tools
-            or not screen.Enabled or not pointer.focused or (player:GetAttribute("OC_CameraMode") or 0)~=Build.first then
-            remove() v.cycle=nil return
+        v.swingable=false
+        if not st or not st.GetHeldStack or not client.items or not client.items.Get or
+            (opt.skin==1 and opt.sword==1 and not opt.apple and not opt.totem and opt.swing==1) then
+            release("main") release("off") trackInput(nil,now) v.armSource,v.rest=nil,nil return
         end
-        local stack=st.GetHeldStack()
-        local tool=stack and client.tools.MiningTool(stack)
-        local gui=guiRoot:FindFirstChild("OpenCraftViewmodelGui")
-        local view=gui and gui.Enabled and gui:FindFirstChild("ViewmodelViewport")
-        local item=view and view.Visible and view:FindFirstChild("ViewItem",true)
-        if not item or not item:IsA("Model") or not view.CurrentCamera or not stack or inp.SecondaryDown then
-            remove() v.cycle=nil return
+        local main=st.GetHeldStack()
+        local off=st.GetOffhandStack and st.GetOffhandStack()
+        local id=main and main.id
+        if v.lastId~=id then v.started,v.queued=nil,nil v.lastId=id end
+        trackInput(inp,now)
+        local def=id and client.items.Get(id)
+        local secondary=off and off.id and client.items.Get(off.id)
+        local mainModel,otherModel,container
+        if third then
+            container=cam
+            mainModel=ch:FindFirstChild(viewCfg.worldMain)
+            otherModel=ch:FindFirstChild(viewCfg.worldOff)
+        else
+            local gui=guiRoot:FindFirstChild(viewCfg.gui)
+            local view=gui and gui.Enabled and gui:FindFirstChild(viewCfg.view)
+            if not view or not view.Visible or not view.CurrentCamera then release("main") release("off") return end
+            container=view
+            mainModel=view:FindFirstChild(viewCfg.main,true)
+            otherModel=view:FindFirstChild(viewCfg.off,true)
         end
-        local pick=tool and tool.toolType=="pickaxe" and opt.skin~=1
-        if v.model and (not pick or v.style~=opt.skin or v.model.Parent~=view) then remove() end
-        if v.id~=stack.id then v.id,v.cycle=stack.id,nil end
-        if not v.cycle and inp.PrimaryDown then v.cycle=0 end
-        local t=v.cycle
-        if t then
-            v.cycle=t+min(dt,.08)/(opt.swing==3 and .23 or .30)
-            if v.cycle>=1 then v.cycle=nil end
+        local right=skin("main",mainModel,container,def,id,third,ch)
+        local left=skin("off",otherModel,container,secondary,off and off.id,third,ch)
+        if left then left:PivotTo(otherModel:GetPivot()) end
+        v.empty=not id or id==0
+        v.swingable=v.empty or def and (def.toolType=="pickaxe" or def.toolType=="sword" or def.toolType=="axe"
+            or def.toolType=="shovel" or def.toolType=="hoe" or def.key==viewCfg.apple or def.key==Build.focus.totemKey
+            or def.category=="block")
+        local t=phase(now)
+        if not third and v.empty and opt.swing>1 then
+            mainModel=container:FindFirstChild(viewCfg.realArm,true) or container:FindFirstChild(viewCfg.arm,true)
+            if mainModel and (v.armSource~=mainModel or t==0) then
+                if t==0 then
+                    v.armSource=mainModel
+                    v.rest=container.CurrentCamera.CFrame:ToObjectSpace(mainModel:GetPivot())
+                else v.rest=nil end
+            end
+        else
+            v.armSource,v.rest=nil,nil
         end
-        if not pick and opt.swing==1 then return end
-        local d=t and math.sin(math.pi*t) or 0
-        local a=opt.swing==3 and math.sin(d*1.57) or d
-        local frame=view.CurrentCamera.CFrame
-        local pose=frame*CFrame.new(-.18*a,-.14*a,-.11*a)*CFrame.Angles(-a*.6,0,a*(opt.swing==3 and 1.05 or .64))
-        if pick then
-            if not v.model then build(view,opt.skin) end
-            local width=view.AbsoluteSize.X/max(1,view.AbsoluteSize.Y)
-            local x=clamp(width*.35,.17,.65)
-            local depth=max(1.02,(x+.39)/max(.2,width*.69))
-            local rest=CFrame.new(x,-.38*depth,-depth)*CFrame.Angles(0,-.17,.23)
-            v.model:PivotTo(pose*rest)
-            v.item,v.before=item,item:GetPivot()
-            item:PivotTo(frame*CFrame.new(0,0,20))
-        elseif opt.swing~=1 and client.pose and client.pose.ItemCFrame then
-            local def=client.items and client.items.Get(stack.id)
-            if not def or def.category=="shield" then return end
-            local kind=def.category=="block" and "block" or "tool"
-            v.item,v.before=item,item:GetPivot()
-            item:PivotTo(pose*client.pose.ItemCFrame(kind,0,0))
+        if not mainModel or not (mainModel:IsA("Model") or mainModel:IsA("BasePart")) then return end
+        local cf=mainModel:GetPivot()
+        if not third and v.swingable and client.pose and opt.swing>1 and t>0 and (not v.empty or v.rest) then
+            local x,y,z,rx,ry,rz=curve(opt.swing,t)
+            local rest=v.empty and v.rest or client.pose.ItemCFrame(def.category=="block" and "block" or "tool",0,0)
+            local pose=CFrame.new(x,y,z)*CFrame.Angles(rx,ry,rz)*rest
+            if not v.empty and st.Settings and st.Settings.mainHand=="left" then
+                local px,py,pz,a,b,c,d,e,f,g,h,i=pose:GetComponents()
+                pose=CFrame.new(-px,py,pz,a,-b,-c,-d,e,f,-g,h,i)
+            end
+            local desired=container.CurrentCamera.CFrame*pose
+            local blend=min(1,t*12,(1-t)*12)
+            cf=cf:Lerp(desired,blend*blend*(3-2*blend))
+            if not right then
+                v.item,v.before=mainModel,mainModel:GetPivot()
+                mainModel:PivotTo(cf)
+                v.written=mainModel:GetPivot()
+            end
         end
+        if right then right:PivotTo(cf) end
     end
     Run:BindToRenderStep(early,Enum.RenderPriority.Input.Value-1,restore)
     Run:BindToRenderStep(late,Enum.RenderPriority.Last.Value-1,function(dt)
@@ -5691,7 +6041,9 @@ do
         local ok,err=pcall(present,dt)
         if not ok then
             restore() remove()
-            opt.skin,opt.swing,opt.free=1,1,false
+            opt.skin,opt.swing,opt.sword=1,1,1
+            opt.apple,opt.totem,opt.spin,opt.through=false,false,false,false
+            if ui.paintStyle then ui.paintStyle() end
             warn("[LUCID] Вид от первого лица: "..tostring(err))
         end
     end)
@@ -6358,25 +6710,68 @@ local people,blocks,helpers,auctions=card(),card(),card(),card()
 local flying,options=card(),card()
 local combat,visuals=card(),card()
 local gfx,hide=card(),card()
+local lookCard,handCard=card(),card()
+app.gear=true
 local group=1
 local nav={}
-for i,title in ipairs({"Игроки","Фарм","Аукцион","Модули","Вид"}) do
+for i,title in ipairs({"Игроки","Фарм","Аукцион","Модули","Вид","Стиль"}) do
     local b=btn(ui.focusPage,0,1,160,40,title,function() group=i refresh() end)
     nav[i]=b
     table.insert(paints,function() paint(b,group==i) end)
 end
 ui.layoutFocus=function(narrow)
     local width=narrow and 514 or 1044
-    local w=floor((width-30)/5)
+    local w=floor((width-2-7*(#nav-1))/#nav)
     for i,b in ipairs(nav) do b.Size=UDim2.fromOffset(w,40) b.Position=UDim2.fromOffset(1+(w+7)*(i-1),1) end
     blocks.Position=UDim2.fromOffset(narrow and 1 or 533,narrow and 500 or 55)
     flying.Position=blocks.Position
     options.Position=blocks.Position
     visuals.Position=blocks.Position
     hide.Position=blocks.Position
+    handCard.Position=blocks.Position
 end
 ui.layoutFocus(ui.narrow)
 local function caption(p,y,s) return txt(p,18,y,474,27,s,14,muted) end
+local function styleRow(card,y,title,key,values,lo,hi,step,suffix)
+    txt(card,18,y,254,38,title,16)
+    local b
+    if step then
+        local function change(n) opt[key]=clamp(opt[key]+n,lo,hi) refresh() end
+        btn(card,281,y,44,38,"−",function() change(-step) end)
+        btn(card,446,y,44,38,"+",function() change(step) end)
+        b=txt(card,326,y,119,38,"",15,white,true)
+    else
+        b=btn(card,281,y,209,38,"",function()
+            if values then opt[key]=opt[key]%#values+1 else opt[key]=not opt[key] end
+            if ui.paintStyle then ui.paintStyle() end
+            refresh()
+        end)
+    end
+    table.insert(paints,function()
+        local value=opt[key]
+        if step then b.Text=value..suffix return end
+        b.Text=values and values[value] or (value and "Вкл" or "Выкл")
+        paint(b,value==true or (values~=nil and value>1))
+    end)
+end
+txt(lookCard,18,8,470,34,"Персонаж   /   F5",20)
+styleRow(lookCard,54,"Крутилка","spin")
+styleRow(lookCard,102,"Скорость","spinRate",nil,45,720,45,"°/с")
+styleRow(lookCard,150,"Камера сквозь блоки","through")
+styleRow(lookCard,198,"Дистанция F5","boom",nil,1,10,1," бл.")
+toggleRow(lookCard,246,"Экипировка в неймтегах","gear")
+caption(lookCard,297,"Включи Player ESP и имена. П / Л — правая и левая рука.")
+caption(lookCard,329,"F5 — вид со спины или спереди. F6 — свободная камера.")
+caption(lookCard,376,"Вращение и модели видны только тебе.")
+txt(handCard,18,8,470,34,"Модели   /   Взмахи",20)
+styleRow(handCard,54,"Взмах","swing",Build.visual.swings)
+styleRow(handCard,102,"Кирка","skin",Build.visual.styles)
+styleRow(handCard,150,"Меч","sword",Build.visual.styles)
+styleRow(handCard,198,"Золотое яблоко","apple")
+styleRow(handCard,246,"Тотем","totem")
+caption(handCard,297,"Модели следуют за предметом в каждой руке.")
+caption(handCard,329,"Новые взмахи — Веер, Раскол и Реверс.")
+caption(handCard,376,"Еда, щит и натяжение лука сохраняют свои анимации.")
 txt(people,18,10,470,34,"Игроки",20)
 toggleRow(people,54,"Player ESP","players")
 toggleRow(people,102,"Имя, здоровье и дистанция","labels")
@@ -6386,7 +6781,7 @@ toggleRow(people,243,"Следовать за целью","follow")
 adjust(people,290,"Поиск цели","chase",4,32," бл.")
 adjust(people,337,"Радиус Player ESP","range",cfg.lo,cfg.hi," бл.")
 local aimLine=caption(people,383,"")
-toggleRow(blocks,5,"Block ESP  ·  v18","blocks")
+toggleRow(blocks,5,"Block ESP  ·  v19","blocks")
 adjust(blocks,48,"Радиус по XZ","blockRange",cfg.lo,cfg.hi," бл.")
 toggleRow(blocks,91,"Дистанции по XZ","distances")
 toggleRow(blocks,134,"Base Chunk  ·  5+ сундуков","baseChunk")
@@ -6506,6 +6901,7 @@ caption(hide,389,"При отключении настройки отображ�
 table.insert(paints,function()
     combat.Visible=group==4 visuals.Visible=group==4
     gfx.Visible=group==5 hide.Visible=group==5
+    lookCard.Visible=group==6 handCard.Visible=group==6
     extraNote.Text=market.details or ""
     totemLine.Text=ext.totemNote trapLine.Text=ext.trapNote camLine.Text=ext.camNote
     people.Visible=group==1 blocks.Visible=group==1
@@ -6572,6 +6968,46 @@ local function target(p)
     if not finite(length) or length>4*B then return end
     return ch,root,head,hp,cap
 end
+local function gearName(id,armor)
+    if not finite(id) or id<=0 or id%1~=0 then return end
+    local get=client.items and client.items.Get
+    local ok,def=false,nil
+    if type(get)=="function" then ok,def=pcall(get,id) end
+    if not ok or type(def)~="table" then return "#"..id end
+    local key=type(def.key)=="string" and def.key or ""
+    if armor then
+        local material=key:match("^([%w]+)_")
+        local short=material and Build.visual.materials[material]
+        if short then return short end
+    end
+    local label=type(def.name)=="string" and def.name or key:gsub("_"," ")
+    if label=="" then return "#"..id end
+    return label
+end
+local function gearText(p)
+    local armor={}
+    for i,attr in ipairs(Build.visual.armor) do
+        local name=gearName(p:GetAttribute(attr),true)
+        if name then table.insert(armor,Build.visual.slots[i].." "..name) end
+    end
+    local function hand(attr)
+        local id=p:GetAttribute(attr)
+        if id==0 then return "—" end
+        return gearName(id,false) or "?"
+    end
+    return table.concat(armor,"   ·   "),"П  "..hand(Build.visual.right).."     /     Л  "..hand(Build.visual.left)
+end
+local function updateGear(w,p,now)
+    local on=app.labels and app.gear
+    if on and (w.char~=p.Character or now>=(w.gearTime or 0)) then
+        local armor,hands=gearText(p)
+        w.char,w.gearTime=p.Character,now+.20
+        if w.armor.Text~=armor then w.armor.Text=armor end
+        if w.hands.Text~=hands then w.hands.Text=hands end
+    end
+    w.armor.Visible=on and w.armor.Text~=""
+    w.hands.Visible=on
+end
 local function buildWidget(p)
     local frame=area(layer,0,0,0,0,base)
     frame.BackgroundTransparency=1
@@ -6586,7 +7022,15 @@ local function buildWidget(p)
     local fill=area(bar,0,0,4,0,green)
     fill.AnchorPoint=Vector2.new(0,1)
     fill.Position=UDim2.fromScale(0,1)
-    local w={frame=frame,edge=edge,tag=tag,bar=bar,fill=fill}
+    local function equipmentLine(y,c)
+        local row=txt(frame,0,0,338,20,"",12,c,true)
+        row.AnchorPoint=Vector2.new(.5,0)
+        row.Position=UDim2.new(.5,0,0,y)
+        row.BackgroundColor3=base row.BackgroundTransparency=.12
+        round(row,5)
+        return row
+    end
+    local w={frame=frame,edge=edge,tag=tag,bar=bar,fill=fill,hands=equipmentLine(-50,white),armor=equipmentLine(-72,swatches[5])}
     widgets[p]=w
     return w
 end
@@ -6788,6 +7232,7 @@ local function drawPlayer(camera,p,root,head,hp,cap,dist,now)
     w.edge.Color=color
     w.tag.TextColor3=color
     w.tag.Visible=app.labels
+    updateGear(w,p,now)
     if app.labels then
         local s=p.Name.."   "..math.round(dist).." бл.   "..(hp and math.ceil(hp).." HP" or "HP ?")
         if w.tag.Text~=s then w.tag.Text=s end
@@ -6835,7 +7280,9 @@ local function updatePlayers(cam,localPos,now)
 end
 local function safe()
     if not live or not focused or not screen.Enabled or panel.Visible or GS.MenuIsOpen or Input:GetFocusedTextBox()
-        or ext.cam or ext.job or ext.restore or not app.aim or (me:GetAttribute("OC_CameraMode") or 0)~=cfg.first then return false end
+        or ext.cam or ext.job or ext.restore or not app.aim then return false end
+    local mode=me:GetAttribute(Build.visual.mode) or cfg.first
+    if mode~=cfg.first and mode~=Build.visual.back and mode~=Build.visual.front then return false end
     if not active.ready or not client.verified or not active.input or not active.state or not active.look
         or active.api~=api or active.api.Seed~=active.seed or active.api.Dimension~=active.dim then return false end
     local st=active.state
@@ -6971,7 +7418,7 @@ local function approach(dt)
     if not app.aim then return end
     if dt<=0 or dt>.18 or not safe() then
         dropAim()
-        app.aimState=active.ready and "Пауза  ·  F5, меню или добыча" or "Жду данные OpenCraft"
+        app.aimState=active.ready and "Пауза  ·  меню, камера или добыча" or "Жду данные OpenCraft"
         return
     end
     local ch=me.Character
@@ -7522,7 +7969,7 @@ function ext.stopCamera()
     ext.restoreView()
     ext.pad.Visible=false
     ext.camNote="F6 • включить / выйти"
-    ext.cam=nil
+    ext.cam=nil ui.freeCamActive=false
     table.clear(ext.camKeys)
 end
 function ext.startCamera()
@@ -7535,7 +7982,7 @@ function ext.startCamera()
     local d=camera.CFrame.LookVector
     ext.cam={camera=camera,pos=camera.CFrame.Position,char=ch,yaw=math.atan2(-d.X,-d.Z),
         pitch=math.asin(clamp(d.Y,-1,1)),world=active.api,seed=active.seed,dim=active.dim,drag=Vector2.zero}
-    ext.pad.Visible=true
+    ext.pad.Visible=true ui.freeCamActive=true
     ext.camNote="F6 • свободная камера"
     setOpen(false)
 end
@@ -8393,11 +8840,13 @@ end
 local early,late=name.."_Aim",name.."_Display"
 local teleport=game:GetService("TeleportService")
 local prefKey="Lucid17_"..cfg.place.."_"..cfg.version
-local bools={"players","silent","follow","labels","blocks","baseChunk","distances","unit","anyBlock","targetHud","items","arcs","otherLots","radar","byHit","noRender","preview","fire","hurt","pop","rain","lightning","potion"}
+local bools={"players","gear","silent","follow","labels","blocks","baseChunk","distances","unit","anyBlock","targetHud","items","arcs","otherLots","radar","byHit","noRender","preview","fire","hurt","pop","rain","lightning","potion"}
+local styleKeys={"skin","swing","sword","apple","totem","spin","spinRate","through","boom"}
 local function preferences()
     local t={aspect=app.aspect,hudScale=app.hudScale,camSpeed=app.camSpeed,discount=app.discount,itemRadius=app.itemRadius,range=app.range,blockRange=app.blockRange,chase=app.chase,speed=app.speed,oresRadius=radius,
         oreLimit=limit,alpha=alpha,fast=perf.on,bright=perf.bright==true,enabled=enabled,group=group}
     for _,k in ipairs(bools) do t[k]=app[k] end
+    for _,key in ipairs(styleKeys) do t["style_"..key]=opt[key] end
     for i,k in ipairs(kinds) do t["b"..i]=k.on t["t"..i]=k.trace t["c"..i]=k.color end
     for key,v in pairs(market.filters) do t["a_"..key]=v end
     for i,o in ipairs(ores) do t["show"..i]=o.on t["mine"..i]=o.mine t["color"..i]=o.color:ToHex() end
@@ -8430,7 +8879,13 @@ local function restoreSettings()
     for _,k in ipairs(bools) do app[k]=value(k,app[k]) end
     for _,k in ipairs({"range","blockRange"}) do app[k]=value(k,app[k],cfg.lo,cfg.hi) end
     app.chase=value("chase",app.chase,4,32) app.speed=value("speed",app.speed,1,40)
-    group=value("group",group,1,5)
+    group=value("group",group,1,#nav)
+    for _,key in ipairs(styleKeys) do
+        local lo,hi=1,#Build.visual.styles
+        if key=="swing" then hi=#Build.visual.swings elseif key=="spinRate" then lo,hi=45,720 elseif key=="boom" then hi=10 end
+        opt[key]=value("style_"..key,opt[key],lo,hi)
+    end
+    if ui.paintStyle then ui.paintStyle() end
     app.aspect=value("aspect",1,1,#ext.ratios)
     app.hudScale=value("hudScale",100,60,130)
     app.camSpeed=value("camSpeed",app.camSpeed,1,50)
@@ -8543,7 +8998,8 @@ connect(Run.Heartbeat,function()
     if now>=nextSave then nextSave=now+1.6 save() end
     if now>=nextAttach then
         nextAttach=now+1
-        if not enabled and (app.aim or app.players or app.blocks or app.baseChunk or app.radar or app.items or app.arcs or app.trap or app.web or app.preview or app.noRender or app.totem or app.targetHud or flight.on or app.auction or panel.Visible) then tryResolve(now) end
+        if not enabled and (app.aim or app.players or app.blocks or app.baseChunk or app.radar or app.items or app.arcs or app.trap or app.web or app.preview or app.noRender or app.totem or app.targetHud or flight.on or app.auction or panel.Visible
+            or opt.skin>1 or opt.swing>1 or opt.sword>1 or opt.totem or opt.apple or opt.spin or opt.through) then tryResolve(now) end
         attach()
     end
     if now>=nextUI then
