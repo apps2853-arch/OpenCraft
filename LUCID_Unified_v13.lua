@@ -1,5 +1,5 @@
--- LUCID Unified v19 | OpenCraft 0.2.3 | F6: free camera
--- Based on v18, Git blob 1572c7b9451d16e9fbb4a2c3e3a9ee1a5f6c2597.
+-- LUCID Unified v20 | OpenCraft 0.2.3 | F6: free camera
+-- Based on v19, Git blob 2ca61d7ffb98852aba8fdb9b0f5c6b0b73a4d16f.
 -- G: Aura, J: Focus. Flight uses local character physics. No server state overrides.
 -- XRay v12 f1fda1f62a1a120726145262255852db47c7f9481f6affe944532a715643d033
 -- Focus 46348fe069fc498747465d4c793bdd1b1e1c06c0d6b5106ac0bdab7ce2b3f67a
@@ -127,19 +127,26 @@ end
 
 -- Cache one 16-layer slice at a time. Keep every ore in the slice for instant filter changes.
 local function scanSlice(job, ids)
-    local out = {}
+    local out,groups = {},nil
     local base = job.y*LAYER
     for offset = 0, LAYER*S-1 do
         local id = bit32.band(buffer.readu16(job.buf,(base+offset)*BYTES), MASK)
         local ore = ids[id]
         if ore then
-            out[#out+1] = {
+            local old=job.hits and job.hits[#out+1]
+            local h=old and old.index==base+offset and old.id==id and old.ore==ore and old or {
                 x=job.x+offset%S+0.5, y=job.y+floor(offset/LAYER)+0.5,
                 z=job.z+floor(offset/S)%S+0.5, ore=ore,
                 index=base+offset, id=id,
             }
+            out[#out+1]=h
+            if not groups then groups={} end
+            local bucket=groups[ore]
+            if not bucket then bucket={} groups[ore]=bucket end
+            bucket[#bucket+1]=h
         end
     end
+    job.byOre=groups
     return out
 end
 
@@ -166,12 +173,13 @@ local function collectJobs(api, cache, x,y,z,r)
                         if d2+dy*dy <= r*r then
                             local key = sliceKey(cx,sy,cz)
                             local job = cache[key]
-                            if not job or job.direct or bufferHeight(job.buf)~=height then
-                                job = {x=cx*S,y=sy*S,z=cz*S,buf=buf,stamp=-1}
+                            if not job or job.direct or job.height~=height then
+                                job = {x=cx*S,y=sy*S,z=cz*S,buf=buf,stamp=-1,height=height}
                             elseif job.buf~=buf then
                                 -- Some readers return fresh snapshots of the same column.
                                 -- Use the newest data, keeping completed slices in round-robin order.
-                                job.buf=buf job.stamp=-1 job.hits=nil
+                                job.buf=buf
+                                job.replaced=true
                             end
                             job.dist = d2+dy*dy
                             nextCache[key] = job
@@ -185,6 +193,7 @@ local function collectJobs(api, cache, x,y,z,r)
         end
     end
     table.sort(jobs,function(a,b)
+        if a.replaced~=b.replaced and a.stamp>=0 and b.stamp>=0 then return a.replaced==true end
         if a.stamp ~= b.stamp then return a.stamp < b.stamp end
         return a.dist < b.dist
     end)
@@ -241,12 +250,8 @@ local function pushNear(heap,h,k)
         heap[i]=h
     end
 end
-local function choose(hits,ores,cap)
-    local buckets,selected,spares={},{},{}
-    for _,ore in ipairs(ores) do buckets[ore]={} end
-    for _,h in ipairs(hits) do
-        if h.ore.on then pushNear(buckets[h.ore],h,cap) end
-    end
+local function finishChoice(buckets,ores,cap)
+    local selected,spares={},{}
     local groups=0
     for _,ore in ipairs(ores) do if #buckets[ore]>0 then groups+=1 end end
     local quota=floor(cap/max(1,groups))
@@ -261,6 +266,67 @@ local function choose(hits,ores,cap)
     for i=1,min(#spares,cap-#selected) do selected[#selected+1]=spares[i] end
     table.sort(selected,nearestFirst)
     return selected
+end
+
+local function choose(hits,ores,cap)
+    local buckets={}
+    for _,ore in ipairs(ores) do buckets[ore]={} end
+    for _,h in ipairs(hits) do
+        if h.ore.on then pushNear(buckets[h.ore],h,cap) end
+    end
+    return finishChoice(buckets,ores,cap)
+end
+
+-- Iterate near shells first. The distance from the eye to the slice's nearest
+-- voxel centre is a lower bound for all its hits, even after the player moves.
+local function selectBuffered(jobs,ores,x,y,z,r,cap,budget)
+    local deadline=budget and os.clock()+budget
+    local buckets,targets,rings={},{},{}
+    for _,ore in ipairs(ores) do buckets[ore]={} end
+    local rr=r*r
+    for n,job in ipairs(jobs) do
+        if deadline and n%64==0 and os.clock()>=deadline then
+            coroutine.yield()
+            deadline=os.clock()+budget
+        end
+        if not job.byOre then continue end
+        local dx,dy,dz=axisGap(x,job.x),axisGap(y,job.y),axisGap(z,job.z)
+        local d=dx*dx+dy*dy+dz*dz
+        if d>rr then continue end
+        local i=floor(math.sqrt(d)/S)+1
+        local band=rings[i]
+        if not band then band={} rings[i]=band end
+        job.nearest=d
+        band[#band+1]=job
+    end
+    for i=1,floor(r/S)+1 do
+        local band=rings[i]
+        if not band then continue end
+        for _,job in ipairs(band) do
+            if deadline and os.clock()>=deadline then
+                coroutine.yield()
+                deadline=os.clock()+budget
+            end
+            if not job.byOre then continue end
+            for ore,group in pairs(job.byOre) do
+                local heap=buckets[ore]
+                local draw=ore.on and (#heap<cap or heap[1].d>=job.nearest)
+                if not draw and not ore.mine then continue end
+                local buf=job.buf
+                for _,h in ipairs(group) do
+                    local dx,dy,dz=h.x-x,h.y-y,h.z-z
+                    local d=dx*dx+dy*dy+dz*dz
+                    if d>rr or (not ore.mine and #heap==cap and d>heap[1].d) then continue end
+                    if bit32.band(buffer.readu16(buf,h.index*BYTES),MASK)~=h.id then continue end
+                    h.d=d
+                    if ore.mine then targets[#targets+1]=h end
+                    if draw then pushNear(heap,h,cap) end
+                end
+            end
+        end
+    end
+    if deadline and os.clock()>=deadline then coroutine.yield() end
+    return finishChoice(buckets,ores,cap),targets,#targets
 end
 
 -- Grid positions use feet cells, never the block under the player. Unknown is nil.
@@ -782,6 +848,7 @@ end
 local function reset()
     cache,queue,cursor = {},{},1
     forgetParts()
+    client.selection=nil
     client.hits={} client.dirty=true client.rebuild=true
     if mine.on then cancelRoute() end
     clearMarkers()
@@ -2128,6 +2195,7 @@ local function initUI()
         local b=button(picker,"Pick"..i,"",15+floor((i-1)/5)*241,65+(i-1)%5*74,231,65,function()
             if mine.on then stopMine("Выбор изменён") end
             ore.mine=not ore.mine
+            forceRefresh=true
             ore.repaint()
         end,shade)
         -- One viewport per ore on the filter page. Compact swatches here.
@@ -2903,7 +2971,7 @@ local function resolve()
         for id,ore in pairs(map) do if ids[id]~=ore then different=true break end end
         for id in pairs(ids) do if not map[id] then different=true break end end
         ids=map
-        if different then cache,queue,cursor={},{},1 client.rebuild=true client.dirty=true end
+        if different then cache,queue,cursor={},{},1 client.selection=nil client.rebuild=true client.dirty=true end
     end
     local state=module(folder,"ClientState")
     if not alive then return end
@@ -3030,7 +3098,8 @@ local function processJobs(now)
     local budget=(perf.slow or Input.TouchEnabled) and 1 or 2
     for _=1,budget do
         local job=queue[cursor]
-        if not job or (job.stamp>=0 and now-job.stamp<(mine.on and 3.5 or (changed and 20 or 6))) then break end
+        if not job or (not job.replaced and job.stamp>=0 and now-job.stamp<(mine.on and 3.5 or (changed and 20 or 6))) then break end
+        local previous=job.hits
         if job.direct then
             local p=job.partial or {index=0,hits={}}
             job.partial=p
@@ -3047,16 +3116,16 @@ local function processJobs(now)
         else
             local ok,current=pcall(api.ChunkBuffer,job.x/S,job.z/S)
             if not ok or not bufferHeight(current) or job.y+S>bufferHeight(current) then
-                job.hits=nil client.rebuild=true client.dirty=true
+                job.hits,job.byOre=nil,nil client.rebuild=true client.dirty=true
                 cursor+=1
                 return
             end
-            job.buf=current
+            job.buf,job.replaced=current,nil
             job.hits=scanSlice(job,ids)
         end
         cursor+=1
         job.stamp=now
-        client.dirty=true
+        if (previous and #previous>0) or #job.hits>0 then client.dirty=true end
         if os.clock()-t>0.0008 then break end
     end
 end
@@ -5745,12 +5814,27 @@ do
         local side=viewCfg.spriteCells*pose.SPRITE_UNIT*scale
         if side==side and side>.05 and side<8*B then return side end
     end
+    local spare={}
+    local function takeMesh(key,style,side)
+        for i=#spare,1,-1 do
+            local r=spare[i]
+            if r.key==key and r.style==style and r.side==side then
+                table.remove(spare,i)
+                return r.model
+            end
+        end
+        return mesh(key,style,side)
+    end
     local function release(slot)
         local rec=v[slot]
         if not rec then return end
         v[slot]=nil
         if rec.added then rec.added:Disconnect() end
-        if rec.model then rec.model:Destroy() end
+        if rec.model and rec.model.Parent then
+            rec.model.Parent=nil
+            if #spare==2 then table.remove(spare,1).model:Destroy() end
+            spare[#spare+1]={key=rec.key,style=rec.style,side=rec.side,model=rec.model}
+        elseif rec.model then rec.model:Destroy() end
         for obj,value in pairs(rec.hidden) do
             if obj.Parent and obj.LocalTransparencyModifier==1 then obj.LocalTransparencyModifier=value end
         end
@@ -5761,7 +5845,7 @@ do
             obj.LocalTransparencyModifier=1
         end
     end
-    local function skin(slot,source,container,def,id,third,ch)
+    local function skin(slot,source,container,def,id,third,ch,now)
         local key,style=shape(def)
         if not style or style==1 or not source or not source:IsA("Model") or not source.PrimaryPart then
             release(slot) return
@@ -5772,22 +5856,36 @@ do
         if not rec then
             local side=sideFor(id,third,ch)
             if not side then return end
-            local m=mesh(key,style,side)
-            rec={model=m,source=source,id=id,style=style,hidden={},height=ch:GetAttribute(viewCfg.height)}
+            local m=takeMesh(key,style,side)
+            rec={model=m,key=key,side=side,source=source,id=id,style=style,hidden={},check=now+.2,height=ch:GetAttribute(viewCfg.height)}
             v[slot]=rec
-            m:PivotTo(source:GetPivot())
+            rec.pose=source:GetPivot()
+            m:PivotTo(rec.pose)
             m.Parent=container
             for _,obj in ipairs(source:GetDescendants()) do cover(rec,obj) end
             rec.added=source.DescendantAdded:Connect(function(obj) if v[slot]==rec then cover(rec,obj) end end)
         end
-        for part in pairs(rec.hidden) do
-            if not part.Parent then rec.hidden[part]=nil
-            elseif part.LocalTransparencyModifier~=1 then
-                rec.hidden[part]=part.LocalTransparencyModifier
-                part.LocalTransparencyModifier=1
+        if now>=rec.check then
+            rec.check=now+.2
+            for part in pairs(rec.hidden) do
+                if not part.Parent then rec.hidden[part]=nil
+                elseif part.LocalTransparencyModifier~=1 then
+                    rec.hidden[part]=part.LocalTransparencyModifier
+                    part.LocalTransparencyModifier=1
+                end
             end
         end
-        return rec.model
+        return rec
+    end
+    local function moveSkin(rec,cf)
+        if rec.pose~=cf then rec.model:PivotTo(cf) rec.pose=cf end
+    end
+    local function viewPart(view,key)
+        local item=v[key]
+        if item and item.Parent and item.Name==key and item:IsDescendantOf(view) then return item end
+        item=view:FindFirstChild(key,true)
+        v[key]=item
+        return item
     end
     local function curve(style,t)
         if style<=1 or t<=0 or t>=1 then return 0,0,0,0,0,0 end
@@ -5893,21 +5991,26 @@ do
                 v.walls[obj]=nil
             end
         end
-        if not keep then v.walls,v.nextWall=nil,nil end
+        if not keep then v.walls,v.nextWall,v.wallFrame,v.wallRoot,v.wallRefresh=nil,nil,nil,nil,nil end
     end
     local function cutaway(cam,ch,eye,root,now)
         if now<(v.nextWall or 0) then return end
-        v.nextWall=now+1/30
+        v.nextWall=now+1/(perf.slow and 18 or 30)
+        if v.wallFrame==cam.CFrame and v.wallRoot==root.Position and now<(v.wallRefresh or 0) then return end
+        v.wallFrame,v.wallRoot,v.wallRefresh=cam.CFrame,root.Position,now+.20
         local folder=workspace:FindFirstChild(Build.world)
         if not folder then clearWalls() return end
         local side=cam.CFrame.RightVector*(B*.35)
         local obscuring=cam:GetPartsObscuringTarget({eye,root.Position,root.Position+side,root.Position-side,root.Position-Vector3.new(0,B*.7,0)},{ch,cam})
-        local keep={}
+        local keep=v.keepWalls or {}
+        v.keepWalls=keep
+        table.clear(keep)
         v.walls=v.walls or {}
         local function fade(x)
             keep[x]=true
-            if v.walls[x]==nil then v.walls[x]=x.LocalTransparencyModifier end
-            x.LocalTransparencyModifier=1
+            local current=x.LocalTransparencyModifier
+            if v.walls[x]==nil or current~=1 then v.walls[x]=current end
+            if current~=1 then x.LocalTransparencyModifier=1 end
         end
         for i,p in ipairs(obscuring) do
             if i>128 then break end
@@ -5946,18 +6049,28 @@ do
     end
     local function resetPresentation()
         release("main") release("off") clearWalls() undoRig()
+        for _,r in ipairs(spare) do r.model:Destroy() end
+        table.clear(spare)
+        v[viewCfg.main],v[viewCfg.off],v[viewCfg.arm],v[viewCfg.realArm]=nil,nil,nil,nil
         v.owner,v.third,v.started,v.lastId,v.angle=nil,false,nil,nil,0
         if v.press then v.press:Disconnect() v.press=nil end
         v.inp,v.queued,v.armSource,v.rest=nil,nil,nil,nil
     end
     v.reset=resetPresentation
     local function present(dt)
+        if not (opt.spin or opt.through or opt.skin>1 or opt.sword>1 or opt.apple or opt.totem or opt.swing>1 or v.yaw) then
+            if v.owner then resetPresentation() end
+            return
+        end
         local cam=workspace.CurrentCamera
         local ch=player.Character
         local hum=ch and ch:FindFirstChildOfClass("Humanoid")
         local mode=player:GetAttribute(viewCfg.mode) or Build.first
         if not cam or not ch or not ch.Parent or not hum or hum.Health<=0 or not screen.Enabled or not pointer.focused
-            or ui.freeCamActive or not client.verified then resetPresentation() return end
+            or ui.freeCamActive or not client.verified then
+            if v.owner then resetPresentation() end
+            return
+        end
         if mode~=Build.first and not thirdPerson(mode) then resetPresentation() return end
         if v.owner~=ch or v.mode~=mode then
             resetPresentation()
@@ -5992,19 +6105,19 @@ do
             local view=gui and gui.Enabled and gui:FindFirstChild(viewCfg.view)
             if not view or not view.Visible or not view.CurrentCamera then release("main") release("off") return end
             container=view
-            mainModel=view:FindFirstChild(viewCfg.main,true)
-            otherModel=view:FindFirstChild(viewCfg.off,true)
+            mainModel=id and id>0 and viewPart(view,viewCfg.main) or nil
+            otherModel=secondary and viewPart(view,viewCfg.off) or nil
         end
-        local right=skin("main",mainModel,container,def,id,third,ch)
-        local left=skin("off",otherModel,container,secondary,off and off.id,third,ch)
-        if left then left:PivotTo(otherModel:GetPivot()) end
+        local right=skin("main",mainModel,container,def,id,third,ch,now)
+        local left=skin("off",otherModel,container,secondary,off and off.id,third,ch,now)
+        if left then moveSkin(left,otherModel:GetPivot()) end
         v.empty=not id or id==0
         v.swingable=v.empty or def and (def.toolType=="pickaxe" or def.toolType=="sword" or def.toolType=="axe"
             or def.toolType=="shovel" or def.toolType=="hoe" or def.key==viewCfg.apple or def.key==Build.focus.totemKey
             or def.category=="block")
         local t=phase(now)
         if not third and v.empty and opt.swing>1 then
-            mainModel=container:FindFirstChild(viewCfg.realArm,true) or container:FindFirstChild(viewCfg.arm,true)
+            mainModel=viewPart(container,viewCfg.realArm) or viewPart(container,viewCfg.arm)
             if mainModel and (v.armSource~=mainModel or t==0) then
                 if t==0 then
                     v.armSource=mainModel
@@ -6014,6 +6127,7 @@ do
         else
             v.armSource,v.rest=nil,nil
         end
+        if not right and (third or t<=0) then return end
         if not mainModel or not (mainModel:IsA("Model") or mainModel:IsA("BasePart")) then return end
         local cf=mainModel:GetPivot()
         if not third and v.swingable and client.pose and opt.swing>1 and t>0 and (not v.empty or v.rest) then
@@ -6033,7 +6147,7 @@ do
                 v.written=mainModel:GetPivot()
             end
         end
-        if right then right:PivotTo(cf) end
+        if right then moveSkin(right,cf) end
     end
     Run:BindToRenderStep(early,Enum.RenderPriority.Input.Value-1,restore)
     Run:BindToRenderStep(late,Enum.RenderPriority.Last.Value-1,function(dt)
@@ -6099,7 +6213,7 @@ local function frameUpdate()
     local rootPart=character and character:FindFirstChild("HumanoidRootPart")
     if not rootPart then
         if mine.on then stopMine("Нет персонажа") end
-        if anchor or #queue>0 or world then reset() end
+        if anchor or #queue>0 or world or client.selection then reset() end
         footer.Text="Ожидание персонажа"
         forceRefresh=true
         return
@@ -6109,6 +6223,7 @@ local function frameUpdate()
         local needed=false
         for _,ore in ipairs(ores) do if ore.on then needed=true break end end
         if not needed then
+            client.selection=nil
             if #queue>0 or anchor or world then reset() end
             if not api or os.clock()-lastResolve>=12 then tryResolve(os.clock()) end
             client.visible=0 footer.Text="Выбери руду для подсветки" forceRefresh=true
@@ -6122,7 +6237,7 @@ local function frameUpdate()
         return
     end
     local now=os.clock()
-    if forceRefresh or (client.rebuild and now-lastQueue>=.075) or now-lastQueue>=(mine.on and .34 or .55) or (client.queueOrigin and (position-client.queueOrigin).Magnitude>B*4 and now-lastQueue>=.15) then
+    if forceRefresh or (client.rebuild and now-lastQueue>=(mine.on and .10 or .24)) or now-lastQueue>=(mine.on and .34 or .55) or (client.queueOrigin and (position-client.queueOrigin).Magnitude>B*4 and now-lastQueue>=.15) then
         client.queueOrigin=position
         client.rebuild=false
         lastQueue=now
@@ -6131,30 +6246,47 @@ local function frameUpdate()
     if mode~="parts" then processJobs(now) end
     scanParts()
     local moved=not lastPos or (position-lastPos).Magnitude>=B*.45
-    if forceRefresh or ((client.dirty or moved or now-lastDraw>1.5) and now-lastDraw>=(perf.slow and .32 or .19)) then
-        lastDraw,lastPos=now,position
-        local hits=gather(cache,x,y,z,radius)
+    if forceRefresh or client.selection or ((client.dirty or moved or now-lastDraw>1.5) and now-lastDraw>=(perf.slow and .32 or .19)) then
         local buffered=mode=="voxels" and client.verified and api.IsLoaded and api.GetBlock and api.IsPending
-        if not buffered then hits=gatherParts(x,y,z,hits) end
+        if forceRefresh or not buffered then client.selection=nil end
+        if not client.selection then
+            lastDraw,lastPos=now,position
+            client.dirty,forceRefresh=false,false
+        end
+        local pick,hits,confirmed
+        if buffered then
+            if not client.selection then
+                local jobs,range,cap=queue,radius,limit
+                local budget=perf.slow and .00055 or Input.TouchEnabled and .00075 or .001
+                client.selection=coroutine.create(function()
+                    return selectBuffered(jobs,ores,x,y,z,range,cap,budget)
+                end)
+            end
+            local ok
+            ok,pick,hits,confirmed=coroutine.resume(client.selection)
+            if not ok then client.selection=nil error(pick) end
+            if not pick then return end
+            client.selection=nil
+        else
+            hits=gatherParts(x,y,z,gather(cache,x,y,z,radius))
+            pick=choose(hits,ores,limit)
+            confirmed=0
+            for _,h in ipairs(hits) do if h.id and h.ore.mine then confirmed+=1 end end
+        end
         client.hits=hits
         if mine.on and not mine.target and #hits>0 then mine.nextPlan=min(mine.nextPlan,now+.03) end
-        local pick=choose(hits,ores,limit)
-        -- Buffered hits were checked against raw voxels by gather. Only re-read
-        -- the bounded draw list here. Mining revalidates each candidate via voxel().
+        -- The player or world may have changed while selecting markers.
         if buffered then
             local n=0
             for _,hit in ipairs(pick) do
-                if voxel(floor(hit.x),floor(hit.y),floor(hit.z))==hit.id then n+=1 pick[n]=hit end
+                local d=(hit.x-x)^2+(hit.y-y)^2+(hit.z-z)^2
+                if d<=radius*radius and voxel(floor(hit.x),floor(hit.y),floor(hit.z))==hit.id then n+=1 pick[n]=hit end
             end
             for i=#pick,n+1,-1 do pick[i]=nil end
         end
         drawBoxes(pick,position,#pick)
         client.visible=#pick
-        local confirmed=0
-        for _,h in ipairs(hits) do if h.id and h.ore.mine then confirmed+=1 end end
         client.mineable=confirmed
-        client.dirty=false
-        forceRefresh=false
     end
     if now-lastStatus>=.25 then
         lastStatus=now
@@ -6781,7 +6913,7 @@ toggleRow(people,243,"Следовать за целью","follow")
 adjust(people,290,"Поиск цели","chase",4,32," бл.")
 adjust(people,337,"Радиус Player ESP","range",cfg.lo,cfg.hi," бл.")
 local aimLine=caption(people,383,"")
-toggleRow(blocks,5,"Block ESP  ·  v19","blocks")
+toggleRow(blocks,5,"Block ESP  ·  v20","blocks")
 adjust(blocks,48,"Радиус по XZ","blockRange",cfg.lo,cfg.hi," бл.")
 toggleRow(blocks,91,"Дистанции по XZ","distances")
 toggleRow(blocks,134,"Base Chunk  ·  5+ сундуков","baseChunk")
@@ -6966,7 +7098,7 @@ local function target(p)
     if hp and hp<=0 then return end
     local length=(head.Position-root.Position).Magnitude
     if not finite(length) or length>4*B then return end
-    return ch,root,head,hp,cap
+    return ch,root,head,hp,cap,hum
 end
 local function gearName(id,armor)
     if not finite(id) or id<=0 or id%1~=0 then return end
@@ -7005,8 +7137,9 @@ local function updateGear(w,p,now)
         if w.armor.Text~=armor then w.armor.Text=armor end
         if w.hands.Text~=hands then w.hands.Text=hands end
     end
-    w.armor.Visible=on and w.armor.Text~=""
-    w.hands.Visible=on
+    local armored=on and w.armor.Text~=""
+    if w.armor.Visible~=armored then w.armor.Visible=armored end
+    if w.hands.Visible~=on then w.hands.Visible=on end
 end
 local function buildWidget(p)
     local frame=area(layer,0,0,0,0,base)
@@ -7212,11 +7345,10 @@ function ext.boxView()
     ext.preview.Visible=true
 end
 
-local function drawPlayer(camera,p,root,head,hp,cap,dist,now)
+local function drawPlayer(camera,p,root,head,hp,cap,dist,now,hum)
     local mid,visible=ext.project(camera,root.Position)
     if not visible or mid.Z<.05 then return end
     local h=head.Position.Y+head.Size.Y*.52
-    local hum=root.Parent and root.Parent:FindFirstChildOfClass("Humanoid")
     local feet=hum and ext.feet(root,hum)
     local low=feet and feet*B or root.Position.Y-max(root.Size.Y*.65,h-root.Position.Y)
     local top=ext.project(camera,Vector3.new(head.Position.X,h,head.Position.Z))
@@ -7227,26 +7359,39 @@ local function drawPlayer(camera,p,root,head,hp,cap,dist,now)
     local w=widgets[p] or buildWidget(p)
     local f=friends[p]
     local color=f and f.friend==true and green or allowed(f,now) and swatches[1] or muted
-    w.frame.Position=UDim2.fromOffset(math.round((max(top.X,bottom.X,mid.X)+min(top.X,bottom.X,mid.X)-width)*.5),math.round((top.Y+bottom.Y-height)*.5))
-    w.frame.Size=UDim2.fromOffset(math.round(width),math.round(height))
-    w.edge.Color=color
-    w.tag.TextColor3=color
-    w.tag.Visible=app.labels
-    updateGear(w,p,now)
-    if app.labels then
-        local s=p.Name.."   "..math.round(dist).." бл.   "..(hp and math.ceil(hp).." HP" or "HP ?")
-        if w.tag.Text~=s then w.tag.Text=s end
+    local x=math.round((max(top.X,bottom.X,mid.X)+min(top.X,bottom.X,mid.X)-width)*.5)
+    local y=math.round((top.Y+bottom.Y-height)*.5)
+    local sx,sy=math.round(width),math.round(height)
+    if w.x~=x or w.y~=y then w.x,w.y=x,y w.frame.Position=UDim2.fromOffset(x,y) end
+    if w.sx~=sx or w.sy~=sy then w.sx,w.sy=sx,sy w.frame.Size=UDim2.fromOffset(sx,sy) end
+    if w.color~=color then w.color=color w.edge.Color=color w.tag.TextColor3=color end
+    if w.tag.Visible~=app.labels then w.tag.Visible=app.labels end
+    local meters,health=math.round(dist),hp and math.ceil(hp)
+    if app.labels and (w.dist~=meters or w.hp~=health) then
+        w.dist,w.hp=meters,health
+        w.tag.Text=p.Name.."   "..meters.." бл.   "..(health and health.." HP" or "HP ?")
     end
-    w.bar.Visible=app.labels and hp~=nil
-    if hp then
+    if w.gearOn~=(app.labels and app.gear) or (w.gearOn and (w.char~=p.Character or now>=(w.gearTime or 0))) then
+        w.gearOn=app.labels and app.gear
+        updateGear(w,p,now)
+    end
+    local bar=app.labels and hp~=nil
+    if w.bar.Visible~=bar then w.bar.Visible=bar end
+    if bar then
         local ratio=clamp(hp/cap,0,1)
-        w.fill.Size=UDim2.fromScale(1,ratio)
-        w.fill.BackgroundColor3=ratio>.5 and green or ratio>.25 and swatches[3] or swatches[1]
+        if w.ratio~=ratio then
+            w.ratio=ratio
+            w.fill.Size=UDim2.fromScale(1,ratio)
+            w.fill.BackgroundColor3=ratio>.5 and green or ratio>.25 and swatches[3] or swatches[1]
+        end
     end
-    w.pass=pass w.frame.Visible=true
+    w.pass=pass
+    if not w.frame.Visible then w.frame.Visible=true end
 end
 local function hidePlayers()
+    if ext.espHidden then return end
     for _,w in pairs(widgets) do w.frame.Visible=false end
+    ext.espHidden=true
 end
 local list={}
 local nextList=0
@@ -7258,25 +7403,43 @@ local function updatePlayers(cam,localPos,now)
         nextList=now+.3
     end
     if not app.players and not app.aim and not app.trap and not app.web then hidePlayers() return end
-    if not app.players and now<(ext.nextFriends or 0) then return end
-    ext.nextFriends=now+.075
-    local shown=0
-    for _,p in ipairs(list) do
-        if p~=me and p.Parent==Players and p.UserId>0 then
-            local _,root,head,hp,cap=target(p)
-            if root then
+    local poll=now>=(ext.nextFriends or 0)
+    if not app.players then
+        hidePlayers()
+        if not poll then return end
+    else
+        ext.espHidden=false
+    end
+    if poll then ext.nextFriends=now+.10 end
+    if poll or not ext.espList then
+        local selected=ext.espList or {}
+        table.clear(selected)
+        for _,p in ipairs(list) do
+            if p==me or p.Parent~=Players or p.UserId<=0 then continue end
+            local ch=p.Character
+            local root=ch and ch:FindFirstChild("HumanoidRootPart")
+            if root and root:IsA("BasePart") and validPos(root.Position) then
                 local dist=(root.Position-localPos).Magnitude/B
-                if dist<=max(app.range,app.chase) then
-                    if app.aim or app.players or app.trap or app.web then requestStatus(p,now) end
-                    if app.players and dist<=app.range and shown<cfg.maxPlayers then
-                        drawPlayer(cam,p,root,head,hp,cap,dist,now)
-                        shown+=1
-                    end
-                end
+                if dist<=max(app.range,app.chase) then requestStatus(p,now) end
+                if dist<=app.range+4 then selected[#selected+1]=p end
+            end
+        end
+        ext.espList=selected
+    end
+    if not app.players then return end
+    local shown=0
+    for _,p in ipairs(ext.espList) do
+        if shown>=cfg.maxPlayers then break end
+        local _,root,head,hp,cap,hum=target(p)
+        if root then
+            local dist=(root.Position-localPos).Magnitude/B
+            if dist<=app.range then
+                drawPlayer(cam,p,root,head,hp,cap,dist,now,hum)
+                shown+=1
             end
         end
     end
-    for _,w in pairs(widgets) do if w.pass~=pass then w.frame.Visible=false end end
+    for _,w in pairs(widgets) do if w.pass~=pass and w.frame.Visible then w.frame.Visible=false end end
 end
 local function safe()
     if not live or not focused or not screen.Enabled or panel.Visible or GS.MenuIsOpen or Input:GetFocusedTextBox()
@@ -8151,6 +8314,7 @@ end
 ext.dropLabels={}
 ext.drops={}
 function ext.items(position,now,camera)
+    local cap=perf.slow and 20 or Input.TouchEnabled and 32 or 64
     if now>=(ext.nextDrops or 0) then
         ext.nextDrops=now+(perf.slow and .35 or .20)
         local folder=workspace:FindFirstChild(cfg.drops)
@@ -8165,17 +8329,21 @@ function ext.items(position,now,camera)
                 if d>app.itemRadius then continue end
                 local id,count,dim=o:GetAttribute("ItemId"),o:GetAttribute("Count"),o:GetAttribute("Dimension")
                 if not finite(id) or id<=0 or id%1~=0 or (dim~=nil and dim~=active.dim) then continue end
+                if #rows>=cap*6 and d>=rows[1].d then continue end
                 local def=client.items.Get(id)
                 if def then
-                    local amount=finite(count) and count>1 and count%1==0 and count<=1000000 and " ×"..count or ""
-                    rows[#rows+1]={part=o,d=d,name=(def.name or def.key or tostring(id))..amount,
-                        dist=math.round(d).." бл.",dim=active.dim}
+                    pushNear(rows,{part=o,d=d,x=n,y=0,z=0,title=def.name or def.key or tostring(id),count=count,dim=active.dim},cap*6)
                 end
             end
         end
-        table.sort(rows,function(a,b)return a.d<b.d end)
+        table.sort(rows,nearestFirst)
+        for _,row in ipairs(rows) do
+            local count=row.count
+            local amount=finite(count) and count>1 and count%1==0 and count<=1000000 and " ×"..count or ""
+            row.name=row.title..amount
+            row.dist=math.round(row.d).." бл."
+        end
     end
-    local cap=perf.slow and 20 or Input.TouchEnabled and 32 or 64
     local scale=(Input.TouchEnabled and .83 or 1)*app.hudScale/100
     local used=0
     local occupied=ext.occupiedTags
@@ -8315,6 +8483,8 @@ end
 ext.endDot=round(area(layer,0,0,9,9,swatches[3]),5)
 ext.endDot.Visible=false
 function ext.arcs(camera,now,show)
+    if not show and not ext.arcsActive then return end
+    ext.arcsActive=show
     local n=0
     ext.endDot.Visible=false
     if show then
@@ -8382,15 +8552,18 @@ function ext.render(camera,root,now)
             ext.chipAt=now
             ext.trail=max(ext.health,ext.trail+(ext.health-ext.trail)*t)
             if math.abs(ext.trail-ext.health)<.002 then ext.trail=ext.health end
-            ext.chip.Size=UDim2.fromScale(ext.trail,1)
+            if ext.lastChip~=ext.trail then ext.lastChip=ext.trail ext.chip.Size=UDim2.fromScale(ext.trail,1) end
         end
     else ext.hud.Visible=false ext.nextCard=0 end
     ext.radar.Visible=not not (show and app.radar)
     if ext.radar.Visible then
         local v=camera.CFrame.LookVector
         local angle=math.atan2(v.X,-v.Z)
-        ext.heading.Rotation=math.deg(angle)
-        ext.heading.Position=UDim2.fromOffset(89+math.sin(angle)*13,94-math.cos(angle)*13)
+        if ext.lastHeading~=angle then
+            ext.lastHeading=angle
+            ext.heading.Rotation=math.deg(angle)
+            ext.heading.Position=UDim2.fromOffset(89+math.sin(angle)*13,94-math.cos(angle)*13)
+        end
         if now>=(ext.radarNext or 0) then ext.drawRadar(root.Position) ext.radarNext=now+.2 end
     end
     if show and app.items then ext.items(root.Position,now,camera)
@@ -8478,7 +8651,7 @@ local function plan(pos,now)
                 -- Finish the current pass. A hot column must not jump the queue on every edit.
                 if j.work then j.work.dirty=true end
                 j.review=0
-                nextBuild=min(nextBuild,os.clock()+.15)
+                nextBuild=min(nextBuild,os.clock()+.27)
             end
             local key=key3(x,y,z)
             if mobs[key] then
@@ -8563,42 +8736,79 @@ local function rectangles(top)
     end
     return out
 end
+local function recordVoxel(j,p,i,id,k)
+    local x,y,z=j.x+i%S,floor(i/LAYER),j.z+floor(i/S)%S
+    if id==active.reg.ID.Chest then p.count+=1 end
+    local last=p.out[#p.out]
+    if k==6 and last and last.id==id and last.y==y and last.z==z and last.x+last.len==x then
+        last.len+=1
+    else
+        p.out[#p.out+1]={id=id,k=k,x=x,y=y,z=z,len=1}
+    end
+end
 local function readColumn(j,a,map)
     if not a.IsLoaded(j.x,j.z) then invalidate(j) return true end
     local p=j.work
     if not p then
-        p={index=0,out={},count=0,top=table.create(LAYER),buf=j.buf}
+        p={index=0,out={},count=0,buf=j.buf}
+        if not j.buf then p.top=table.create(LAYER) end
         j.work=p
     end
     local buf=p.buf
-    local finish=min(j.h*LAYER,p.index+(buf and 4096 or 256))
     local band,read=bit32.band,buffer.readu16
     local mask,bytes=cfg.mask,cfg.bytes
-    for i=p.index,finish-1 do
-        local id
-        if buf then id=band(read(buf,i*bytes),mask)
-        else
-            id=a.GetBlock(j.x+i%S,floor(i/LAYER),j.z+floor(i/S)%S)
-            if not finite(id) or id<0 or id>mask or id%1~=0 then invalidate(j) return true end
+    local finish=min(j.h*LAYER,p.index+(buf and 4096 or 256))
+    if buf then
+        -- Two consecutive little-endian u16 voxels. All validated layer sizes are even.
+        local high=p.high or 0
+        for i=p.index,finish-1,2 do
+            local pair=buffer.readu32(buf,i*bytes)
+            if pair==0 then continue end
+            high=i+2
+            local id=band(pair,mask)
+            local k=map[id]
+            if k then recordVoxel(j,p,i,id,k) end
+            id=band(bit32.rshift(pair,16),mask)
+            k=map[id]
+            if k then recordVoxel(j,p,i+1,id,k) end
         end
-        if id==Build.air then continue end
-        p.top[i%LAYER+1]=floor(i/LAYER)+1
-        local k=map[id]
-        if not k then continue end
-        local x,y,z=j.x+i%S,floor(i/LAYER),j.z+floor(i/S)%S
-        if id==active.reg.ID.Chest then p.count+=1 end
-        local last=p.out[#p.out]
-        if k==6 and last and last.id==id and last.y==y and last.z==z and last.x+last.len==x then
-            last.len+=1
-        else
-            p.out[#p.out+1]={id=id,k=k,x=x,y=y,z=z,len=1}
+        p.high=high
+    else
+        for i=p.index,finish-1 do
+            local id=a.GetBlock(j.x+i%S,floor(i/LAYER),j.z+floor(i/S)%S)
+            if not finite(id) or id<0 or id>mask or id%1~=0 then invalidate(j) return true end
+            if id==Build.air then continue end
+            p.top[i%LAYER+1]=floor(i/LAYER)+1
+            local k=map[id]
+            if k then recordVoxel(j,p,i,id,k) end
         end
     end
     p.index=finish
     if finish<j.h*LAYER then return false end
+    local base=baseMatch(p.count)
+    if base and buf then
+        -- Only bases need roof geometry. Search downwards, one bounded slice at a time.
+        if not p.top then
+            p.top=table.create(LAYER)
+            p.roof,p.remaining=p.high,LAYER
+            return false
+        end
+        local lo=max(0,p.roof-4096)
+        for i=p.roof-1,lo,-1 do
+            if band(read(buf,i*bytes),mask)==Build.air then continue end
+            local slot=i%LAYER+1
+            if not p.top[slot] then
+                p.top[slot]=floor(i/LAYER)+1
+                p.remaining-=1
+                if p.remaining==0 then break end
+            end
+        end
+        p.roof=lo
+        if p.remaining>0 and lo>0 then return false end
+    end
     j.hits=p.out
-    j.base=baseMatch(p.count)
-    j.surface=j.base and rectangles(p.top) or nil
+    j.base=base
+    j.surface=base and rectangles(p.top) or nil
     j.work=nil
     return true,p.dirty
 end
@@ -8645,12 +8855,14 @@ local function scan(now,pos)
     local x,y,z=pos.X/B,pos.Y/B,pos.Z/B
     local r=app.blockRange
     local shift=not app.origin or (pos.X-app.origin.X)^2+(pos.Z-app.origin.Z)^2>=(B*3)^2
-    if now>=nextBuild or app.lastRange~=r or shift then
+    if now>=nextBuild or app.lastRange~=r or (shift and now>=(ext.planAt or 0)) then
+        if app.lastRange~=r then nextShow=0 end
         app.lastRange=r app.origin=pos
-        plan(pos,now) nextBuild=now+.65 nextShow=0
+        plan(pos,now) nextBuild=now+.65 ext.planAt=now+.14
     end
     local t=os.clock()
-    local budget=perf.slow and .00055 or Input.TouchEnabled and .00085 or .00125
+    local budget=perf.slow and .00043 or Input.TouchEnabled and .00068 or .001
+    if client.selection then budget*=.55 end
     for _=1,cfg.scanSlices do
         local j=ext.pending and ext.pending[index]
         if not j then break end
@@ -8679,6 +8891,11 @@ local function scan(now,pos)
     elseif (anchor.Position-pos).Magnitude>128 then anchor.CFrame=CFrame.new(pos) end
     local groups={}
     for i=1,#kinds do groups[i]={} end
+    local constrained=perf.on and perf.slow
+    local cap=constrained and 384 or cfg.markerLimit
+    local growth=constrained and 32 or Input.TouchEnabled and 64 or 96
+    local markerCap,tileCap=min(cap,#markers+growth),min(cap,#tiles+growth)
+    local found=0
     local samples,nearMissing=0,false
     local candidates={}
     ext.bases={}
@@ -8694,7 +8911,7 @@ local function scan(now,pos)
             baseCount+=1
             ext.bases[baseCount]={x=j.x,z=j.z}
             for _,tile in ipairs(app.baseChunk and j.surface or {}) do
-                if tileCount>=cfg.markerLimit then break end
+                if tileCount>=tileCap then break end
                 tileCount+=1
                 mark(tiles,tileCount,Vector3.new(j.x+tile.x,tile.y+.028,j.z+tile.z)*B,
                     Vector3.new(tile.w,.045,tile.d)*B,swatches[1],.58,2)
@@ -8702,6 +8919,7 @@ local function scan(now,pos)
         end
         if not app.blocks and not farm.on then continue end
         for _,h in ipairs(j.hits) do
+            if not (app.blocks and kinds[h.k].on) and not (farm.on and h.id==farm.id) then continue end
             local dz=(h.z+.5-z)^2
             if dz>r*r then continue end
             local left,right=h.x,h.x+h.len-1
@@ -8714,8 +8932,9 @@ local function scan(now,pos)
             if d<=r*r then
                 if farm.on and h.id==farm.id and d+(h.y+.5-y)^2<=r*r then table.insert(candidates,h) end
                 if app.blocks and kinds[h.k].on then
-                    h.dist,h.left,h.right=d,left,right
-                    table.insert(groups[h.k],h)
+                    found+=1
+                    h.d,h.left,h.right=d,left,right
+                    pushNear(groups[h.k],h,markerCap)
                 end
             end
         end
@@ -8723,19 +8942,17 @@ local function scan(now,pos)
     for i=tileCount+1,#tiles do if tiles[i].Visible then tiles[i].Visible=false end end
     farm.candidates=candidates
     farm.scanned=samples>0 and not nearMissing
-    local count,found=0,0
+    local count=0
     visible,labels={},{}
+    local reserved=0
+    local quota=floor(markerCap/#kinds)
+    for _,g in ipairs(groups) do reserved+=min(quota,#g) end
     for i,group in ipairs(groups) do
         local used=0
-        found+=#group
-        table.sort(group,function(l,r)
-            if l.dist~=r.dist then return l.dist<r.dist end
-            if l.x~=r.x then return l.x<r.x end
-            if l.y~=r.y then return l.y<r.y end
-            return l.z<r.z
-        end)
+        reserved-=min(quota,#group)
+        table.sort(group,nearestFirst)
         for _,h in ipairs(group) do
-            if count>=cfg.markerLimit then break end
+            if count>=markerCap-reserved then break end
             local valid=true
             for bx=h.left,h.right do
                 if not matchesBlock(a,bx,h.y,h.z,h.id) then valid=false break end
@@ -8755,7 +8972,7 @@ local function scan(now,pos)
                 end
                 s=(mobs[id] or (app.names and app.names[id]) or "?"):gsub("_"," ")
             end
-            if app.distances then s..=(i==1 and "  " or "")..math.round(math.sqrt(h.dist)).." бл." end
+            if app.distances then s..=(i==1 and "  " or "")..math.round(math.sqrt(h.d)).." бл." end
             if #s>0 then table.insert(labels,{pos=v,k=i,text=s}) end
         end
     end
@@ -8765,18 +8982,22 @@ local function scan(now,pos)
         local current=ext.pending and ext.pending[index]
         local progress=current and current.work
         if progress then
-            local mode=progress.buf and "Чтение" or "GetBlock"
-            app.scanState=mode.." "..floor(100*progress.index/(current.h*LAYER)).."%  ·  Проверено 0  ·  Чанки "..app.coverage
+            local mode=progress.roof and "Поверхность" or progress.buf and "Чтение" or "GetBlock"
+            local progressCells=progress.roof and current.h*LAYER-progress.roof or progress.index
+            app.scanState=mode.." "..floor(100*progressCells/(current.h*LAYER)).."%  ·  Проверено 0  ·  Чанки "..app.coverage
         elseif not current then
             app.scanState="Нет данных блоков  ·  Проверено 0  ·  Чанки "..app.coverage
         end
     end
-    if tileCount>=cfg.markerLimit then app.scanState="Лимит поверхности  ·  "..app.scanState end
+    if tileCount>=tileCap then app.scanState="Лимит поверхности  ·  "..app.scanState end
+    if constrained and (found>cap or tileCount>=cap) then app.scanState="FPS Boost  ·  "..app.scanState end
 end
 
 local function drawLabels(cam)
     local n=0
-    local occupied={}
+    local occupied=ext.labelGrid or {}
+    ext.labelGrid=occupied
+    table.clear(occupied)
     local cap=perf.slow and 38 or Input.TouchEnabled and 64 or 128
     local offset=Vector3.new(0,B*.56,0)
     for index,h in ipairs(labels) do
@@ -8797,9 +9018,16 @@ local function drawLabels(cam)
             t=round(txt(layer,0,0,wide,16,"",11,white,true),4)
             t.AnchorPoint=Vector2.new(.5,.5) t.BackgroundTransparency=.11 tags[n]=t
         end
-        t.Text=h.text t.TextColor3=h.k==1 and Color3.new(0,0,0) or white
-        t.BackgroundColor3=h.k==1 and rgb("F5F5EF") or base
-        t.Size=UDim2.fromOffset(wide,16) t.Position=UDim2.fromOffset(px,py) t.Visible=true
+        if t.Text~=h.text then t.Text=h.text end
+        local isMob=h.k==1
+        local bg=isMob and rgb("F5F5EF") or base
+        if t.BackgroundColor3~=bg then t.BackgroundColor3=bg end
+        local color=isMob and Color3.new(0,0,0) or white
+        if t.TextColor3~=color then t.TextColor3=color end
+        if t.Size.X.Offset~=wide then t.Size=UDim2.fromOffset(wide,16) end
+        local at=t.Position
+        if at.X.Offset~=px or at.Y.Offset~=py then t.Position=UDim2.fromOffset(px,py) end
+        if not t.Visible then t.Visible=true end
     end
     for i=n+1,#tags do tags[i].Visible=false end
 end
@@ -8807,6 +9035,11 @@ end
 
 local function drawLines(cam)
     if not app.blocks and #visible==0 and #labels==0 and #traces==0 and #tags==0 then return end
+    local frame=cam.CFrame
+    if ext.lineCamera==cam and ext.lineFrame==frame and ext.lineVisible==visible and ext.lineFov==cam.FieldOfView
+        and ext.lineOrigin==ext.origin and ext.lineSize==ext.size and ext.lineEnabled==app.blocks and ext.lineSlow==perf.slow then return end
+    ext.lineCamera,ext.lineFrame,ext.lineVisible,ext.lineFov=cam,frame,visible,cam.FieldOfView
+    ext.lineOrigin,ext.lineSize,ext.lineEnabled,ext.lineSlow=ext.origin,ext.size,app.blocks,perf.slow
     drawLabels(cam)
     local origin=ext.project(cam,cam.CFrame.Position+cam.CFrame.LookVector*B)
     local x,y=origin.X,origin.Y
