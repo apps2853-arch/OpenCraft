@@ -1,5 +1,5 @@
--- LUCID Unified v17 | OpenCraft 0.2.3 | F6: free camera
--- Based on v16, Git blob 014ea3d571df8877ce368c5001508036ed39e668.
+-- LUCID Unified v18 | OpenCraft 0.2.3 | F6: free camera
+-- Based on v17, Git blob b81e1c3d175bac2ab595476ce6a5bc19633603f1.
 -- G: Aura, J: Focus. Flight uses local character physics. No server state overrides.
 -- XRay v12 f1fda1f62a1a120726145262255852db47c7f9481f6affe944532a715643d033
 -- Focus 46348fe069fc498747465d4c793bdd1b1e1c06c0d6b5106ac0bdab7ce2b3f67a
@@ -6386,7 +6386,7 @@ toggleRow(people,243,"Следовать за целью","follow")
 adjust(people,290,"Поиск цели","chase",4,32," бл.")
 adjust(people,337,"Радиус Player ESP","range",cfg.lo,cfg.hi," бл.")
 local aimLine=caption(people,383,"")
-toggleRow(blocks,5,"Block ESP","blocks")
+toggleRow(blocks,5,"Block ESP  ·  v18","blocks")
 adjust(blocks,48,"Радиус по XZ","blockRange",cfg.lo,cfg.hi," бл.")
 toggleRow(blocks,91,"Дистанции по XZ","distances")
 toggleRow(blocks,134,"Base Chunk  ·  5+ сундуков","baseChunk")
@@ -6731,9 +6731,10 @@ ext.boxTitle=ext.head(ext.preview,"SHULKER",470)
 ext.boxLine=txt(ext.preview,10,190,450,28,"",14,muted,true)
 ext.tiles={}
 for i=1,cfg.boxSlots do
-    local b=btn(ext.preview,12+(i-1)%9*50,41+floor((i-1)/9)*49,46,45,"",11,function()
+    local b=btn(ext.preview,12+(i-1)%9*50,41+floor((i-1)/9)*49,46,45,"",function()
         ext.selected=i ext.showSlot()
     end)
+    b.TextSize=11
     b.TextWrapped=true
     connect(b.MouseEnter,function() if not Input.TouchEnabled then ext.selected=i ext.showSlot() end end)
     ext.tiles[i]=b
@@ -8018,7 +8019,7 @@ local function baseMatch(chests)
     return chests>=cfg.baseMin
 end
 local function invalidate(j)
-    j.work,j.hits,j.surface,j.base,j.stamp=nil,nil,nil,false,-1
+    j.work,j.hits,j.surface,j.base,j.review=nil,nil,nil,false,0
 end
 local function plan(pos,now)
     local a=active.api
@@ -8027,12 +8028,16 @@ local function plan(pos,now)
             if not finite(x) or not finite(y) or not finite(z) or active.api~=a then return end
             local j=cells[key3(floor(x/S),0,floor(z/S))]
             if j then
-                -- Keep validated markers until the replacement column is complete.
-                j.work,j.stamp,j.review=nil,-1,0
-                nextBuild=min(nextBuild,os.clock()+.05)
-                nextShow=0
+                -- Finish the current pass. A hot column must not jump the queue on every edit.
+                if j.work then j.work.dirty=true end
+                j.review=0
+                nextBuild=min(nextBuild,os.clock()+.15)
             end
-            if a.GetBlock(x,y,z)~=active.reg.ID.MobSpawner then mobs[key3(x,y,z)]=nil end
+            local key=key3(x,y,z)
+            if mobs[key] then
+                local ok,id=pcall(a.GetBlock,x,y,z)
+                if not ok or id~=active.reg.ID.MobSpawner then mobs[key]=nil end
+            end
         end)
     end
     local x,z,r=pos.X/B,pos.Z/B,app.blockRange
@@ -8044,25 +8049,40 @@ local function plan(pos,now)
             if d>r*r then continue end
             total+=1
             if not a.IsLoaded(x0,z0) then continue end
-            local buf=a.ChunkBuffer and a.ChunkBuffer(cx,cz)
-            local h=height(buf)
-            if not h then
-                if buf~=nil or type(a.WorldTall)~="boolean" then continue end
-                h=a.WorldTall and Build.tallHeight or Build.shortHeight
-            end
             local key=key3(cx,0,cz)
             local j=cells[key]
-            if not j or j.h~=h or j.buf~=buf then
-                j={x=x0,z=z0,h=h,buf=buf,stamp=0,key=key}
+            local buf
+            if type(a.ChunkBuffer)=="function" then
+                local ok,value=pcall(a.ChunkBuffer,cx,cz)
+                if ok then buf=value end
             end
-            j.d=d
+            local h=height(buf)
+            if not h then
+                buf=nil
+                if type(a.WorldTall)=="boolean" then
+                    h=a.WorldTall and Build.tallHeight or Build.shortHeight
+                elseif j then
+                    h=j.h
+                else
+                    continue
+                end
+            end
+            if not j or j.h~=h then
+                j={x=x0,z=z0,h=h,stamp=0,key=key}
+            elseif j.buf~=buf then
+                -- Some clients return a different buffer object for the same column.
+                -- Retain the current pass, then rescan from the newest source.
+                j.review=0
+                if j.work then j.work.dirty=true end
+            end
+            j.buf,j.d=buf,d
             fresh[key]=j
             q[#q+1]=j
         end
     end
     table.sort(q,function(l,r)
-        if l.stamp~=r.stamp then return l.stamp<r.stamp end
         if (l.work~=nil)~=(r.work~=nil) then return l.work~=nil end
+        if l.stamp~=r.stamp then return l.stamp<r.stamp end
         if l.d~=r.d then return l.d<r.d end
         return l.key<r.key
     end)
@@ -8097,15 +8117,13 @@ local function rectangles(top)
     return out
 end
 local function readColumn(j,a,map)
-    if not a.IsLoaded(j.x,j.z) or (a.ChunkBuffer and a.ChunkBuffer(j.x/S,j.z/S)~=j.buf) then
-        invalidate(j) return true
-    end
+    if not a.IsLoaded(j.x,j.z) then invalidate(j) return true end
     local p=j.work
     if not p then
-        p={index=0,out={},count=0,top=table.create(LAYER)}
+        p={index=0,out={},count=0,top=table.create(LAYER),buf=j.buf}
         j.work=p
     end
-    local buf=j.buf
+    local buf=p.buf
     local finish=min(j.h*LAYER,p.index+(buf and 4096 or 256))
     local band,read=bit32.band,buffer.readu16
     local mask,bytes=cfg.mask,cfg.bytes
@@ -8114,7 +8132,7 @@ local function readColumn(j,a,map)
         if buf then id=band(read(buf,i*bytes),mask)
         else
             id=a.GetBlock(j.x+i%S,floor(i/LAYER),j.z+floor(i/S)%S)
-            if not finite(id) or id<0 or id>mask then invalidate(j) return true end
+            if not finite(id) or id<0 or id>mask or id%1~=0 then invalidate(j) return true end
         end
         if id==Build.air then continue end
         p.top[i%LAYER+1]=floor(i/LAYER)+1
@@ -8135,13 +8153,18 @@ local function readColumn(j,a,map)
     j.base=baseMatch(p.count)
     j.surface=j.base and rectangles(p.top) or nil
     j.work=nil
-    return true
+    return true,p.dirty
+end
+local function matchesBlock(a,x,y,z,id)
+    if a.IsPending and a.IsPending(x,y,z) then return false end
+    local ok,current=pcall(a.GetBlock,x,y,z)
+    return ok and current==id
 end
 local function confirmed(j,a)
     local ordinary=0
     for _,h in ipairs(j.hits) do
         if h.id==active.reg.ID.Chest then
-            if (not a.IsPending or not a.IsPending(h.x,h.y,h.z)) and a.GetBlock(h.x,h.y,h.z)==h.id then
+            if matchesBlock(a,h.x,h.y,h.z,h.id) then
                 ordinary+=1
                 if baseMatch(ordinary) then return true end
             end
@@ -8184,9 +8207,19 @@ local function scan(now,pos)
     for _=1,cfg.scanSlices do
         local j=ext.pending and ext.pending[index]
         if not j then break end
-        if readColumn(j,a,active.map) then
+        local ok,done,dirty=pcall(readColumn,j,a,active.map)
+        if not ok then
+            -- A failed getter should only discard this column, never the entire scan.
+            if not j.failed then warn("[LUCID] Block ESP "..j.key.." • "..tostring(done)) end
+            invalidate(j)
+            j.failed=true
+        end
+        if not ok or done then
             stamp+=1 j.stamp=stamp index+=1
-            j.review=now+(edit and 16 or 4)
+            if j.hits then
+                j.failed=nil
+                j.review=dirty and 0 or now+(edit and 16 or 4)
+            end
         end
         if os.clock()-t>min(cfg.scanBudget,budget) then break end
     end
@@ -8204,7 +8237,8 @@ local function scan(now,pos)
     ext.bases={}
     local tileCount,baseCount=0,0
     for _,j in ipairs(jobs) do
-        if not j.hits or not a.IsLoaded(j.x,j.z) or (a.ChunkBuffer and a.ChunkBuffer(j.x/S,j.z/S)~=j.buf) then
+        if not a.IsLoaded(j.x,j.z) then invalidate(j) end
+        if not j.hits then
             if j.d<=32^2 then nearMissing=true end
             continue
         end
@@ -8257,7 +8291,7 @@ local function scan(now,pos)
             if count>=cfg.markerLimit then break end
             local valid=true
             for bx=h.left,h.right do
-                if (a.IsPending and a.IsPending(bx,h.y,h.z)) or a.GetBlock(bx,h.y,h.z)~=h.id then valid=false break end
+                if not matchesBlock(a,bx,h.y,h.z,h.id) then valid=false break end
             end
             if not valid then continue end
             count+=1
@@ -8280,6 +8314,16 @@ local function scan(now,pos)
     end
     for i=count+1,#markers do if markers[i].Visible then markers[i].Visible=false end end
     app.scanState="Базы "..baseCount.."  ·  ESP "..count.."/"..found.."  ·  Проверено "..samples.."  ·  Чанки "..app.coverage
+    if samples==0 and #jobs>0 then
+        local current=ext.pending and ext.pending[index]
+        local progress=current and current.work
+        if progress then
+            local mode=progress.buf and "Чтение" or "GetBlock"
+            app.scanState=mode.." "..floor(100*progress.index/(current.h*LAYER)).."%  ·  Проверено 0  ·  Чанки "..app.coverage
+        elseif not current then
+            app.scanState="Нет данных блоков  ·  Проверено 0  ·  Чанки "..app.coverage
+        end
+    end
     if tileCount>=cfg.markerLimit then app.scanState="Лимит поверхности  ·  "..app.scanState end
 end
 
