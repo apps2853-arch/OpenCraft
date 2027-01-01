@@ -1,5 +1,5 @@
--- LUCID Unified v20 | OpenCraft 0.2.3 | F6: free camera
--- Based on v19, Git blob 2ca61d7ffb98852aba8fdb9b0f5c6b0b73a4d16f.
+-- LUCID Unified v21 | OpenCraft 0.2.3 | F6: free camera
+-- Based on v20, Git blob df95f2e4b244f0601f9e3d42e57ec236d344607a.
 -- G: Aura, J: Focus. Flight uses local character physics. No server state overrides.
 -- XRay v12 f1fda1f62a1a120726145262255852db47c7f9481f6affe944532a715643d033
 -- Focus 46348fe069fc498747465d4c793bdd1b1e1c06c0d6b5106ac0bdab7ce2b3f67a
@@ -3144,6 +3144,7 @@ function opt.region()
         return true
     end
     if not dim or type(tile)~="string" or type(grid)~="string" then return false end
+    if type(td)~="string" then shift=nil end
     if prev and prev.tile==tile and prev.grid==grid and prev.dim==dim and prev.td==td and prev.shift==shift then return true end
     local x,z=tile:match("^(%-?%d+),(%-?%d+)$")
     local size,strip=grid:match("^[^,]+,[^,]+,[^,]+,[^,]+,([^,]+),([^,]+)")
@@ -3163,7 +3164,7 @@ function opt.region()
     local margin=max(2,math.ceil(strip))
     if w<=2*margin then return false end
     local x0,z0=x*w-(shift or 0),z*w-(shift or 0)
-    opt.bounds={tile=tile,dim=dim,td=td,grid=grid,shift=shift,x=x0+margin,z=z0+margin,
+    opt.bounds={left=x0,back=z0,width=w,tile=tile,dim=dim,td=td,grid=grid,shift=shift,x=x0+margin,z=z0+margin,
         x1=x0+w-margin,z1=z0+w-margin}
     if prev and mine.on then
         if base.job or farm.on then stopMine("Смена региона") else cancelRoute("Смена региона") end
@@ -6665,6 +6666,9 @@ function market.draw()
 end
 
 app.blockRange=cfg.blockRadius app.distances=true app.unit=true app.auction=false app.speed=11
+app.run=false app.runSpeed=12 app.strafe=false app.orbit=3 app.reverse=false
+app.survey=false
+local survey={rows={},shown={},page=1,status="Сканер выключен",points={},segments={}}
 -- Local physics, in blocks/sec. Never change server flags or shared movement constants.
 local flight={on=false,note="Готов к запуску",axis={},velocity=Vector3.zero}
 function flight.stop(note)
@@ -6674,6 +6678,7 @@ function flight.stop(note)
     if flight.attachment then flight.attachment:Destroy() flight.attachment=nil end
     flight.root,flight.previous,flight.world,flight.seed,flight.dim=nil,nil,nil,nil,nil
     flight.velocity,flight.probe=Vector3.zero,nil
+    flight.since,flight.speedLimit,flight.dt,flight.notice=nil,nil,nil,nil
     table.clear(flight.axis)
     if wasOn then flight.note=note or "Полёт отключён" end
     if flight.pad then flight.pad.Visible=false end
@@ -6682,6 +6687,12 @@ function flight.toggle()
     if flight.on then flight.stop() return end
     if mine.on then flight.note="Сначала останови добычу" return end
     local motion,shapes=client.flight,client.shapes
+    local c=client.constants
+    if not c or not finite(c.FLY_ACCEL_K) or not finite(c.FLY_BRAKE_K) or not finite(c.FLY_VERTICAL_K)
+        or not finite(c.FLY_SPEED_BLOCKS) or not finite(c.FLY_VERTICAL_BLOCKS)
+        or min(c.FLY_ACCEL_K,c.FLY_BRAKE_K,c.FLY_VERTICAL_K,c.FLY_SPEED_BLOCKS,c.FLY_VERTICAL_BLOCKS)<=0 then
+        flight.note="Жду параметры FlightController" return
+    end
     if not client.verified or not active.ready or not client.input or not motion or not motion.Sweep
         or not motion.Smooth or not shapes or not shapes.GetBoxes or not shapes.IsShaped then
         flight.note="Жду мир, ввод и FlightController" tryResolve(os.clock()) return
@@ -6725,6 +6736,43 @@ function flight.boxes(id,state,x,y,z)
     local shapes=client.shapes
     if shapes.IsShaped(id) then return shapes.GetBoxes(id,state,"collision",flight.read,x,y,z) end
 end
+-- FlightController.Sweep may push out of a solid. Only retain requested velocity.
+function flight.keep(wanted,actual)
+    return math.sign(wanted)*clamp(actual*math.sign(wanted),0,math.abs(wanted))
+end
+function flight.observe(delta,v,dt,now)
+    local d=delta.Magnitude
+    local jump=d>max(4,v.Magnitude*dt*2+2)
+    local back=v.Magnitude>1 and d>.8 and delta:Dot(v.Unit)<-max(.8,dt*v.Magnitude)
+    if jump or back then
+        if d>16 or (flight.since and now-flight.since<4) then return "stop" end
+        return "brake"
+    end
+end
+-- CharacterController writes WalkSpeed during its own frame. Own only the physics step.
+function flight.restoreRun()
+    local h=flight.runner
+    flight.runner=nil
+    if h and h.Parent and h.WalkSpeed==flight.applied then h.WalkSpeed=flight.before end
+end
+function flight.run(dt)
+    flight.restoreRun()
+    if not live or not focused or not screen.Enabled or dt<=0 or dt>.2 or panel.Visible or GS.MenuIsOpen
+        or Input:GetFocusedTextBox() or mine.on or ext.cam or ext.job or ext.restore or opt.meal
+        or not active.ready or not client.verified or active.api~=api or active.dim~=api.Dimension
+        or active.seed~=api.Seed or not client.state or client.state.IsMenuOpen() or client.state.GameInputBlocked() then return end
+    local ch=me.Character
+    local h=ch and ch:FindFirstChildOfClass("Humanoid")
+    local root=ch and ch:FindFirstChild("HumanoidRootPart")
+    if not root or not h or h.Health<=0 or h.SeatPart or root.Anchored or root:FindFirstChild("OpenCraftFly")
+        or not validPos(root.Position) or not validPos(h.MoveDirection) or h.MoveDirection.Magnitude<.01
+        or h.FloorMaterial==Enum.Material.Air or not finite(h.WalkSpeed) or h.WalkSpeed<=0 then return end
+    local p=(root.Position+h.MoveDirection*B*max(1,app.runSpeed*dt))/B
+    if not api.IsLoaded(floor(p.X),floor(p.Z)) then return end
+    flight.runner,flight.before,flight.applied=h,h.WalkSpeed,clamp(app.runSpeed,1,20)*B
+    h.WalkSpeed=flight.applied
+end
+
 function flight.step(dt)
     local ch,root=me.Character,flight.root
     local hum=ch and ch:FindFirstChildOfClass("Humanoid")
@@ -6737,33 +6785,43 @@ function flight.step(dt)
     end
     if not finite(dt) or dt<=0 then return end
     local pos=root.Position/B
-    if not validPos(pos) or dt>.35 or (flight.previous and (pos-flight.previous).Magnitude>max(4,app.speed*dt*2+2)) then
-        flight.stop("Остановлен • скачок позиции или пауза") return
+    if not validPos(pos) or dt>.35 then flight.stop("Остановлен • координаты или пауза") return end
+    local now=os.clock()
+    if flight.previous then
+        local state=flight.observe(pos-flight.previous,flight.velocity,flight.dt,now)
+        if state=="stop" then flight.stop("Повторный откат • полёт остановлен") return end
+        if state=="brake" then
+            flight.velocity,flight.probe=Vector3.zero,nil
+            flight.speedLimit=min(app.speed,client.constants.FLY_SPEED_BLOCKS)
+            flight.since,flight.notice=now,now+3
+        end
     end
-    flight.previous=pos
+    flight.previous,flight.dt=pos,dt
     local input,st,c=client.input,client.state,client.constants
     local paused=panel.Visible or GS.MenuIsOpen or Input:GetFocusedTextBox() or st.IsMenuOpen() or st.GameInputBlocked()
-    local h=root.Size.Y*.5 + hum.HipHeight
-    if hum.RigType~=Enum.HumanoidRigType.R15 then
-        local leg=ch:FindFirstChild("Right Leg")
-        if not leg then flight.stop("Нет данных о высоте ног") return end
-        h+=leg.Size.Y
-    end
-    local feet=pos-Vector3.new(0,h/B,0)
+    local footY=ext.feet(root,hum)
+    if not footY then flight.stop("Нет данных о высоте ног") return end
+    local feet=Vector3.new(pos.X,footY,pos.Z)
     if not height(flight.world.ChunkBuffer and flight.world.ChunkBuffer(floor(pos.X/S),floor(pos.Z/S))) then
         flight.stop("Чанк недоступен") return
     end
     local want=Vector3.zero
-    if not paused then
+    local speed=min(app.speed,flight.speedLimit or app.speed)
+    local hover=flight.since and now-flight.since<.24
+    if not paused and not hover then
         local move=hum.MoveDirection
         local up=input.JumpHeld or Input:IsKeyDown(Enum.KeyCode.Space)
         local down=input.SneakHeld or input.SneakToggle or Input:IsKeyDown(Enum.KeyCode.LeftShift)
         local vertical=(up and 1 or 0)-(down and 1 or 0)
         for _,value in pairs(flight.axis) do vertical+=value end
-        want=Vector3.new(move.X*app.speed,clamp(vertical,-1,1)*min(app.speed,c.FLY_VERTICAL_BLOCKS),move.Z*app.speed)
+        local flat=Vector3.new(move.X,0,move.Z)
+        if flat.Magnitude>1 then flat=flat.Unit end
+        want=flat*speed+Vector3.new(0,clamp(vertical,-1,1)*min(speed,c.FLY_VERTICAL_BLOCKS),0)
     end
     local motion=client.flight
-    local smooth=motion.Smooth(flight.velocity,want,dt,max(8,c.FLY_ACCEL_K),max(14,c.FLY_BRAKE_K),c.FLY_VERTICAL_K)
+    local smooth=motion.Smooth(flight.velocity,want,min(dt,.08),c.FLY_ACCEL_K,c.FLY_BRAKE_K,c.FLY_VERTICAL_K)
+    if hover then smooth=Vector3.zero end
+    if want.X==0 and want.Z==0 then smooth=Vector3.new(0,smooth.Y,0) end
     if paused or smooth.Magnitude<.025 then smooth=Vector3.zero end
     local clipped=motion.Sweep(flight.read,flight.boxes,feet,smooth,dt,nil,nil,nil,root.AssemblyLinearVelocity/B)
     if not validPos(clipped) or clipped.Magnitude>app.speed*2+5 then flight.stop("Не удалось проверить траекторию") return end
@@ -6779,7 +6837,8 @@ function flight.step(dt)
         end
         flight.probe=nil
     end
-    flight.velocity=clipped
+    -- Sweep may add a depenetration impulse. Don't feed that impulse back into Smooth.
+    flight.velocity=Vector3.new(flight.keep(smooth.X,clipped.X),flight.keep(smooth.Y,clipped.Y),flight.keep(smooth.Z,clipped.Z))
     if not flight.motor then
         flight.attachment=new("Attachment",root,{Name="LucidFlightAnchor"})
         flight.motor=new("LinearVelocity",root,{Name="LucidFlight",Attachment0=flight.attachment,
@@ -6788,7 +6847,9 @@ function flight.step(dt)
     end
     if flight.motor.Parent~=root or flight.attachment.Parent~=root then flight.stop("Потерян контроллер") return end
     flight.motor.VectorVelocity=clipped*B
-    flight.note=paused and "Пауза  ·  удержание высоты" or "Fly  ·  "..math.round(root.AssemblyLinearVelocity.Magnitude/B).." бл/с"
+    flight.note=paused and "Пауза  ·  удержание высоты" or
+        (flight.notice and now<flight.notice and "Скачок позиции • торможение" or
+        "Fly  ·  "..math.round(root.AssemblyLinearVelocity.Magnitude/B).." бл/с"..(flight.speedLimit and "  ·  лимит "..speed or ""))
 end
 
 local paints={}
@@ -6801,7 +6862,8 @@ local function toggleRow(parent,y,title,id)
     txt(parent,18,y,315,38,title,17)
     local b=btn(parent,380,y,110,38,"",function()
         app[id]=not app[id]
-        if id=="aim" or id=="silent" or id=="follow" then dropAim() end
+        if id=="aim" or id=="silent" or id=="follow" or id=="strafe" then dropAim() end
+        if id=="survey" then survey.reset() end
         if id=="blocks" or id=="baseChunk" or id=="radar" then app.replan=true end
         if id=="trap" or id=="web" then
             local on=app[id]
@@ -6843,10 +6905,11 @@ local flying,options=card(),card()
 local combat,visuals=card(),card()
 local gfx,hide=card(),card()
 local lookCard,handCard=card(),card()
+survey.left,survey.right=card(),card()
 app.gear=true
 local group=1
 local nav={}
-for i,title in ipairs({"Игроки","Фарм","Аукцион","Модули","Вид","Стиль"}) do
+for i,title in ipairs({"Игроки","Фарм","Аукцион","Модули","Вид","Стиль","Поиск"}) do
     local b=btn(ui.focusPage,0,1,160,40,title,function() group=i refresh() end)
     nav[i]=b
     table.insert(paints,function() paint(b,group==i) end)
@@ -6861,6 +6924,7 @@ ui.layoutFocus=function(narrow)
     visuals.Position=blocks.Position
     hide.Position=blocks.Position
     handCard.Position=blocks.Position
+    survey.right.Position=blocks.Position
 end
 ui.layoutFocus(ui.narrow)
 local function caption(p,y,s) return txt(p,18,y,474,27,s,14,muted) end
@@ -6913,7 +6977,7 @@ toggleRow(people,243,"Следовать за целью","follow")
 adjust(people,290,"Поиск цели","chase",4,32," бл.")
 adjust(people,337,"Радиус Player ESP","range",cfg.lo,cfg.hi," бл.")
 local aimLine=caption(people,383,"")
-toggleRow(blocks,5,"Block ESP  ·  v20","blocks")
+toggleRow(blocks,5,"Block ESP  ·  v21","blocks")
 adjust(blocks,48,"Радиус по XZ","blockRange",cfg.lo,cfg.hi," бл.")
 toggleRow(blocks,91,"Дистанции по XZ","distances")
 toggleRow(blocks,134,"Base Chunk  ·  5+ сундуков","baseChunk")
@@ -6947,14 +7011,42 @@ adjust(helpers,265,"Радиус поиска","blockRange",cfg.lo,cfg.hi," бл
 caption(helpers,322,"Радиус общий с Block ESP. Отрисовку можно отключить.")
 caption(helpers,352,"До трёх попыток. Открытие меню останавливает фарм.")
 caption(helpers,382,"Подбор подтверждается приростом предметов в инвентаре.")
-txt(flying,18,10,470,34,"Полёт",20)
-local fly=btn(flying,18,55,472,42,"Fly",flight.toggle)
-adjust(flying,115,"Скорость","speed",1,40," бл/с")
-local flyLine=caption(flying,172,"")
-caption(flying,213,"WASD / джойстик, прыжок — вверх, присед — вниз.")
-caption(flying,245,"На телефоне удерживай + или − для смены высоты.")
-caption(flying,277,"Локальная физика с проверкой столкновений.")
-caption(flying,317,"Сервер может скорректировать положение персонажа.")
+local fly=btn(flying,18,12,472,39,"Fly",flight.toggle)
+adjust(flying,59,"Скорость Fly","speed",1,40," бл/с")
+local flyLine=caption(flying,99,"")
+caption(flying,126,"Прыжок / присед или + / − для смены высоты")
+toggleRow(flying,162,"Speed  ·  на земле","run")
+adjust(flying,207,"Скорость бега","runSpeed",1,20," бл/с")
+toggleRow(flying,257,"Target Strafe","strafe")
+adjust(flying,302,"Радиус круга","orbit",2,6," бл.")
+toggleRow(flying,347,"Обратное направление","reverse")
+caption(flying,390,"Strafe заменяет погоню. Fly имеет приоритет над Speed.")
+do
+    local left,right=survey.left,survey.right
+    toggleRow(left,12,"Поиск по региону","survey")
+    survey.scope=caption(left,61,"")
+    survey.progress=caption(left,93,"")
+    survey.note=caption(left,125,"")
+    toggleRow(left,169,"Маршрут и метка","guide")
+    app.guide=true
+    survey.goal=caption(left,221,"")
+    survey.pathNote=caption(left,252,"")
+    btn(left,18,295,226,40,"Ближайшая",function() survey.choose(1) end)
+    btn(left,254,295,236,40,"Снять метку",function() survey.choose() end)
+    caption(left,350,"Верхний мир  ·  от 6 сундуков в чанке. Ад  ·  спавнеры.")
+    caption(left,382,"Архив — точка вне загрузки. Линия — маршрут полёта.")
+    survey.title=txt(right,18,9,472,32,"Координаты",18)
+    for i=1,7 do
+        local row=btn(right,18,49+(i-1)*45,472,39,"",function() survey.choose(survey.shown[i]) end)
+        row.TextSize=15
+        survey.rows[i]=row
+    end
+    btn(right,18,372,136,40,"‹ Назад",function() survey.page=max(1,survey.page-1) refresh() end)
+    survey.pages=txt(right,157,372,190,40,"",16,white,true)
+    btn(right,350,372,140,40,"Далее ›",function() survey.page+=1 refresh() end)
+end
+
+
 toggleRow(auctions,12,"Auction Sniper","auction")
 local price=btn(auctions,18,57,472,34,"",function() app.unit=not app.unit market.reset() refresh() end)
 for i,row in ipairs(cfg.filters) do
@@ -7034,6 +7126,8 @@ table.insert(paints,function()
     combat.Visible=group==4 visuals.Visible=group==4
     gfx.Visible=group==5 hide.Visible=group==5
     lookCard.Visible=group==6 handCard.Visible=group==6
+    survey.left.Visible=group==7 survey.right.Visible=group==7
+    if group==7 then survey.paint() end
     extraNote.Text=market.details or ""
     totemLine.Text=ext.totemNote trapLine.Text=ext.trapNote camLine.Text=ext.camNote
     people.Visible=group==1 blocks.Visible=group==1
@@ -7396,13 +7490,13 @@ end
 local list={}
 local nextList=0
 local function updatePlayers(cam,localPos,now)
-    if not app.players and not app.aim and not app.trap and not app.web and not app.targetHud then hidePlayers() return end
+    if not app.players and not app.aim and not app.strafe and not app.trap and not app.web and not app.targetHud then hidePlayers() return end
     pass+=1
     if now>=nextList then
         list=Players:GetPlayers()
         nextList=now+.3
     end
-    if not app.players and not app.aim and not app.trap and not app.web then hidePlayers() return end
+    if not app.players and not app.aim and not app.strafe and not app.trap and not app.web then hidePlayers() return end
     local poll=now>=(ext.nextFriends or 0)
     if not app.players then
         hidePlayers()
@@ -7441,9 +7535,9 @@ local function updatePlayers(cam,localPos,now)
     end
     for _,w in pairs(widgets) do if w.pass~=pass and w.frame.Visible then w.frame.Visible=false end end
 end
-local function safe()
+local function safe(orbitOnly)
     if not live or not focused or not screen.Enabled or panel.Visible or GS.MenuIsOpen or Input:GetFocusedTextBox()
-        or ext.cam or ext.job or ext.restore or not app.aim then return false end
+        or ext.cam or ext.job or ext.restore or not (app.aim or (orbitOnly and app.strafe)) then return false end
     local mode=me:GetAttribute(Build.visual.mode) or cfg.first
     if mode~=cfg.first and mode~=Build.visual.back and mode~=Build.visual.front then return false end
     if not active.ready or not client.verified or not active.input or not active.state or not active.look
@@ -7535,7 +7629,65 @@ function aura.pick(eye,now)
         end
     end
 end
+-- Target-relative motion in XZ. A radial correction converges to the selected radius.
+function aura.tangent(flat,radius,sign)
+    local dist=flat.Magnitude
+    if dist<.001 then return Vector3.new(sign,0,0) end
+    local dir=flat.Unit
+    local radial=clamp((dist-radius)*.82,-1,1)
+    return dir*radial+Vector3.new(-dir.Z,0,dir.X)*(math.sqrt(max(0,1-radial*radial))*sign)
+end
+function aura.room(root,hum,move)
+    local feet=ext.feet(root,hum)
+    if not feet then return false end
+    local y=floor(feet+.08)
+    local reach=flight.on and app.speed or app.run and app.runSpeed or hum.WalkSpeed/B
+    local steps=clamp(math.ceil((.65+reach*.08)*2),2,8)
+    for i=1,steps do
+        local p=root.Position/B+move*(i*.5)
+        local x,z=floor(p.X),floor(p.Z)
+        if voxel(x,y,z)~=active.air or voxel(x,y+1,z)~=active.air then return false end
+        if not flight.on then
+            local id=voxel(x,y-1,z)
+            if not id or id==Build.lava or not active.reg.IsSolid(id) then return false end
+        end
+    end
+    return true
+end
+function aura.orbit(hum,root,other)
+    if hum.SeatPart or root.Anchored or not other.Parent or not active.air then aura.brake() return end
+    local delta=(other.Position-root.Position)/B
+    local flat=Vector3.new(delta.X,0,delta.Z)
+    local sign=app.reverse and -1 or 1
+    if aura.flipUntil and os.clock()<aura.flipUntil then sign=-sign end
+    local move=aura.tangent(flat,app.orbit,sign)
+    if not aura.room(root,hum,move) then
+        local alt=aura.tangent(flat,app.orbit,-sign)
+        if not aura.room(root,hum,alt) then aura.brake() return end
+        aura.flipUntil=sign==(app.reverse and -1 or 1) and os.clock()+1.2 or nil
+        move=alt
+    end
+    if aura.walk~=hum or aura.sprint then aura.brake() end
+    aura.walk=hum
+    hum:Move(move,false)
+end
+function aura.strafeStep(dt)
+    if dt<=0 or dt>.18 or not safe(true) then dropAim() return end
+    local ch=me.Character
+    local hum=ch and ch:FindFirstChildOfClass("Humanoid")
+    local root=ch and ch:FindFirstChild("HumanoidRootPart")
+    if not root or not hum or hum.Health<=0 or not validPos(root.Position) or (aura.localChar and aura.localChar~=ch) then
+        dropAim() return
+    end
+    local eye=active.state.AimRay()
+    if not validPos(eye) or (eye-root.Position).Magnitude>B*2 then dropAim() return end
+    local point,other=aura.pick(eye,os.clock())
+    if not point or not safe(true) or lock.Character~=aura.model then dropAim() return end
+    aura.orbit(hum,root,other)
+end
+
 function aura.follow(hum,root,other,input)
+    if app.strafe then aura.orbit(hum,root,other) return end
     if not app.follow or hum.SeatPart then aura.brake() return end
     local d=other.Position-root.Position
     local flat=Vector3.new(d.X,0,d.Z)
@@ -8785,7 +8937,7 @@ local function readColumn(j,a,map)
     end
     p.index=finish
     if finish<j.h*LAYER then return false end
-    local base=baseMatch(p.count)
+    local base=not j.survey and baseMatch(p.count)
     if base and buf then
         -- Only bases need roof geometry. Search downwards, one bounded slice at a time.
         if not p.top then
@@ -9070,13 +9222,398 @@ local function drawLines(cam)
     end
     for i=used+1,#traces do traces[i].Visible=false end
 end
+-- VoxelRenderer p243 uses block X/Z, p244 takes chunk X/Z. No chunk requests.
+-- Keep coordinates only after visiting a column, never retain an unloaded buffer.
+function survey.choose(i)
+    local p=type(i)=="table" and i or survey.points[i]
+    if p and not (survey.data and survey.data.index[p.key]) then return end
+    survey.selected=p and p.key
+    survey.path,survey.thread,survey.nextPlan=nil,nil,0
+    survey.noteText=nil
+    if p then app.guide=true end
+end
+function survey.hide()
+    if survey.label then survey.label.Visible=false end
+    for _,v in ipairs(survey.segments) do v.Visible=false end
+end
+function survey.reset()
+    survey.hide()
+    survey.choose()
+    if survey.event then survey.event:Disconnect() survey.event=nil end
+    survey.data=nil survey.points={} survey.shown={} survey.page=1
+    survey.status=app.survey and "Жду данные мира" or "Сканер выключен"
+end
+function survey.coords(p)
+    return string.format("X %d   Y %d   Z %d",p.x,p.y,p.z)
+end
+function survey.paint()
+    local s=survey.data
+    survey.scope.Text=s and ((s.hell and "Ад  ·  спавнеры" or "Мир  ·  сундуки").."   /   "..(s.bounds and s.bounds.tile or "локальный обзор")) or ""
+    survey.progress.Text=s and ("Проверено чанков  "..s.seen..(s.total and " / "..s.total or "").."    ·    найдено "..#survey.points) or ""
+    survey.note.Text=survey.status
+    local sel=s and s.index[survey.selected]
+    survey.goal.Text=sel and survey.coords(sel) or "Выбери точку из списка"
+    survey.pathNote.Text=sel and (app.guide and (survey.noteText or "Строю маршрут…") or "Маршрут выключен") or ""
+    local pages=max(1,math.ceil(#survey.points/7))
+    survey.page=min(survey.page,pages)
+    survey.pages.Text=survey.page.." / "..pages
+    survey.title.Text="Найдено  ·  "..#survey.points
+    for i,b in ipairs(survey.rows) do
+        local p=survey.points[(survey.page-1)*7+i]
+        survey.shown[i]=p
+        b.Visible=p~=nil
+        if p then
+            b.Text=(s.hell and "Спавнер" or "Сундуки ×"..p.n).."    "..survey.coords(p).."   ·   "..p.d.." бл."..(p.old and "  архив" or "")
+            paint(b,p.key==survey.selected)
+        end
+    end
+end
+function survey.new(a,b,hell)
+    local s={api=a,seed=active.seed,dim=active.dim,reg=active.reg,bounds=b,hell=hell,
+        columns={},index={},seen=0,cursor=0,localCursor=0,alt=false,nextList=0,filter={}}
+    if b then
+        s.x0,s.z0=floor(b.left/S),floor(b.back/S)
+        s.w=math.ceil((b.left+b.width)/S)-s.x0
+        s.total=s.w*(math.ceil((b.back+b.width)/S)-s.z0)
+    end
+    for id,k in pairs(active.map) do
+        if hell and k==1 then s.filter[id]=1 end
+    end
+    if not hell then s.filter[active.reg.ID.Chest]=2 end
+    if a.BlockChanged and a.BlockChanged.Connect then
+        survey.event=a.BlockChanged:Connect(function(x,y,z)
+            if not finite(x) or not finite(z) or s~=survey.data then return end
+            local k=key3(floor(x/S),0,floor(z/S))
+            local c=s.columns[k]
+            if c then c.next=0 end
+            if s.work and s.work.key==k then s.work.changed=true end
+            if survey.selected then survey.nextPlan=0 end
+        end)
+    end
+    return s
+end
+-- Sweep the whole tile and a moving square concurrently. A failed IsLoaded is
+-- not evidence that the column contains no matches.
+function survey.probe(s,pos,now)
+    local cx,cz
+    s.alt=not s.alt
+    if s.priority then
+        cx,cz=floor(s.priority.x/S),floor(s.priority.z/S)
+        s.priority=nil
+    elseif s.total and s.alt then
+        local n=s.cursor
+        cx,cz=s.x0+n%s.w,s.z0+floor(n/s.w)
+        s.cursor=(n+1)%s.total
+    else
+        local n=s.localCursor
+        if n==0 then s.cx,s.cz=floor(pos.X/S),floor(pos.Z/S) end
+        s.localCursor=(n+1)%1089
+        local ring=math.ceil((math.sqrt(n+1)-1)/2)
+        cx,cz=s.cx,s.cz
+        if ring>0 then
+            local k=n-(ring*2-1)^2
+            local edge=floor(k/(2*ring))
+            local v=k%(2*ring)-ring
+            if edge==0 then cx+=v cz-=ring
+            elseif edge==1 then cx+=ring cz+=v
+            elseif edge==2 then cx-=v cz+=ring
+            else cx-=ring cz-=v end
+        end
+        if s.total and (cx<s.x0 or cz<s.z0 or cx>=s.x0+s.w or cz>=s.z0+s.total/s.w) then return end
+    end
+    local x,z=cx*S,cz*S
+    local a=s.api
+    if not a.IsLoaded(x,z) then return end
+    local key=key3(cx,0,cz)
+    local c=s.columns[key]
+    if c and c.next>now then return end
+    local j=cells[key]
+    if not (c and c.next==0) and j and j.hits and not j.work and (j.review or 0)>now and not j.failed then
+        s.work={key=key,x=x,z=z,hits=j.hits,verify=1,found={}}
+        return
+    end
+    local buf=a.ChunkBuffer and a.ChunkBuffer(cx,cz)
+    local h=height(buf)
+    if not h then
+        if type(a.WorldTall)~="boolean" then return end
+        buf=nil h=a.WorldTall and Build.tallHeight or Build.shortHeight
+    end
+    s.work={key=key,x=x,z=z,h=h,buf=buf,verify=1,found={},survey=true}
+end
+function survey.finish(s,j,now)
+    local prev=s.columns[j.key]
+    if not prev then s.seen+=1 end
+    local list=j.found
+    if not s.hell then
+        if #list<6 then list={} else list[1].n=#list list={list[1]} end
+    end
+    if #list>0 or (prev and prev.list) then s.nextList=0 end
+    if prev and prev.list then
+        for _,p in ipairs(prev.list) do s.index[p.key]=nil end
+    end
+    for _,p in ipairs(list) do
+        p.key=s.hell and key3(p.x,p.y,p.z) or j.key
+        s.index[p.key]=p
+    end
+    if survey.selected and not s.index[survey.selected] then survey.choose() end
+    s.columns[j.key]={next=now+(survey.event and 24 or 6),list=#list>0 and list or nil}
+    s.work=nil
+end
+function survey.slice(s,now)
+    local j=s.work
+    local a=s.api
+    if not a.IsLoaded(j.x,j.z) then s.work=nil return end
+    if not j.hits then
+        if not readColumn(j,a,s.filter) then return end
+        if not j.hits then s.work=nil return end
+    end
+    local b=s.bounds
+    for i=j.verify,min(j.verify+63,#j.hits) do
+        local p=j.hits[i]
+        j.verify=i+1
+        if not s.filter[p.id] then continue end
+        if b and (p.x<b.left or p.z<b.back or p.x>=b.left+b.width or p.z>=b.back+b.width) then continue end
+        if matchesBlock(a,p.x,p.y,p.z,p.id) then
+            table.insert(j.found,{x=p.x,y=p.y,z=p.z})
+        end
+    end
+    if j.verify>#j.hits then
+        if j.changed then s.work=nil else survey.finish(s,j,now) end
+    end
+end
+function survey.rank(s,pos)
+    local result={}
+    for _,p in pairs(s.index) do
+        p.d=math.round(math.sqrt((p.x+.5-pos.X)^2+(p.y+.5-pos.Y)^2+(p.z+.5-pos.Z)^2))
+        p.old=not s.api.IsLoaded(p.x,p.z)
+        result[#result+1]=p
+    end
+    table.sort(result,function(a,b)
+        if a.d==b.d then return a.key<b.key end
+        return a.d<b.d
+    end)
+    survey.points=result
+end
+-- Flight path through known empty feet and head cells only. A partial path
+-- ends at the best reachable voxel, never crosses a gap in the stream.
+function survey.route(start,dest,clear,pause)
+    local queue,best={},{}
+    local function push(x,y,z,parent,g)
+        local k=key3(x,y,z)
+        if best[k] and best[k]<=g then return end
+        if not clear(x,y,z) then best[k]=-1 return end
+        best[k]=g
+        local h=math.abs(dest.x-x)+math.abs(dest.y-y)+math.abs(dest.z-z)
+        local node={x=x,y=y,z=z,g=g,h=h,f=g+1.3*h,key=k,parent=parent}
+        local i=#queue+1
+        while i>1 and queue[floor(i/2)].f>node.f do
+            queue[i]=queue[floor(i/2)] i=floor(i/2)
+        end
+        queue[i]=node
+    end
+    push(start.x,start.y,start.z,nil,0)
+    local nearest
+    for step=1,2400 do
+        if #queue==0 then break end
+        if step%8==0 then pause() end
+        local node=queue[1]
+        local tail=table.remove(queue)
+        if #queue>0 then
+            local i=1
+            while 2*i<=#queue do
+                local j=2*i
+                if j<#queue and queue[j+1].f<queue[j].f then j+=1 end
+                if tail.f<=queue[j].f then break end
+                queue[i]=queue[j] i=j
+            end
+            queue[i]=tail
+        end
+        if best[node.key]~=node.g then continue end
+        if not nearest or node.h<nearest.h then nearest=node end
+        if node.h<=1 then break end
+        local x,y,z=node.x,node.y,node.z
+        local g=node.g+1
+        for _,d in ipairs(dirs) do push(x+d[1],y,z+d[2],node,g) end
+        push(x,y+1,z,node,g)
+        push(x,y-1,z,node,g)
+    end
+    local path={}
+    local full=nearest and nearest.h<=1
+    while nearest do
+        path[#path+1]=nearest
+        local prev=nearest.parent
+        nearest.parent=nil
+        nearest=prev
+    end
+    return path,full
+end
+function survey.clear(x,y,z)
+    return opt.inside(x,z) and voxel(x,y,z)==active.air and voxel(x,y+1,z)==active.air
+end
+function survey.navigate(s,now,pos,root)
+    local point=s.index[survey.selected]
+    if not point or not app.guide then
+        survey.path,survey.thread,survey.nextPlan=nil,nil,0
+        return
+    end
+    local hum=root.Parent:FindFirstChildOfClass("Humanoid")
+    local y=hum and ext.feet(root,hum)
+    if not y or not active.air or not s.api.IsPending then
+        survey.path,survey.thread=nil,nil survey.noteText="Нет данных для маршрута" return
+    end
+    local start=cell(floor(pos.X),floor(y+.1),floor(pos.Z))
+    local function distance(p)
+        return (p.x-start.x)^2+(p.y-start.y)^2+(p.z-start.z)^2
+    end
+    local path=survey.path
+    if path and #path>0 then
+        local i=#path
+        while i>1 and distance(path[i-1])<=distance(path[i]) do
+            path[i]=nil i-=1
+        end
+        if distance(path[i])>4 or (i>1 and not survey.clear(path[i-1].x,path[i-1].y,path[i-1].z)) then
+            survey.path=nil survey.nextPlan=0
+        end
+    end
+    if survey.to and not same(point,survey.to) then
+        survey.thread,survey.path,survey.nextPlan=nil,nil,0
+    end
+    if not survey.thread then
+        if now<(survey.nextPlan or 0) then return end
+        survey.to=point
+        survey.thread=coroutine.create(function()
+            return survey.route(start,point,survey.clear,function()
+                if os.clock()>=survey.deadline then coroutine.yield() end
+            end)
+        end)
+    end
+    survey.deadline=os.clock()+(perf.slow and .00025 or .00053)
+    local ok,result,full=coroutine.resume(survey.thread)
+    if not ok then error(result) end
+    if not result then return end
+    survey.thread=nil
+    if #result>0 and distance(result[#result])>9 then survey.nextPlan=0 return end
+    survey.path=result
+    survey.nextPlan=now+(full and 2 or 1.2)
+    if full then survey.noteText=#result==1 and "Цель рядом" or "Маршрут полёта  ·  "..(#result-1).." бл."
+    elseif #result>1 then survey.noteText="Частичный путь  ·  дальше нет прохода или данных"
+    else survey.noteText="Только метка  ·  нет известного прохода" end
+end
+function survey.tick(now)
+    if not active.ready or not active.map or not opt.region() then
+        if survey.data then survey.reset() end
+        survey.status="Жду мир и границы региона" return
+    end
+    local a,b=active.api,opt.bounds
+    local s=survey.data
+    if s and (s.api~=a or s.seed~=active.seed or s.dim~=active.dim or s.reg~=active.reg or s.bounds~=b) then
+        survey.reset() s=nil
+    end
+    local hell=active.dim=="volcanic"
+    if not hell and active.dim~="overworld" then survey.status="Нужен обычный мир или ад" return end
+    local id=active.reg.ID[hell and "MobSpawner" or "Chest"]
+    if not finite(id) or active.map[id]~=(hell and 1 or 2) then survey.status="Нет ID в реестре" return end
+    local root=me.Character and me.Character:FindFirstChild("HumanoidRootPart")
+    if not root or not validPos(root.Position) then survey.thread,survey.path=nil,nil survey.nextPlan=0 return end
+    if not s then s=survey.new(a,b,hell) survey.data=s end
+    local sel=s.index[survey.selected]
+    if sel and (now>=(s.checkAt or 0)) then
+        s.checkAt=now+.4
+        if a.IsLoaded(sel.x,sel.z) then
+            local k=key3(floor(sel.x/S),0,floor(sel.z/S))
+            local c=s.columns[k]
+            if c and (sel.old or not s.filter[a.GetBlock(sel.x,sel.y,sel.z)]) then
+                c.next=0
+                s.priority=sel
+            end
+        end
+    end
+    local pos=root.Position/B
+    local deadline=os.clock()+(perf.slow and .00025 or Input.TouchEnabled and .00038 or .00065)
+    for i=1,80 do
+        if s.work then survey.slice(s,now) else survey.probe(s,pos,now) end
+        if os.clock()>=deadline then break end
+    end
+    if now>=s.nextList then
+        survey.rank(s,pos) s.nextList=now+.45
+        survey.status=not b and "Границы неизвестны  ·  обзор ±16 чанков" or
+            (s.seen==s.total and "Все чанки проверены  ·  обновляю" or "Вне загрузки чанки остаются непроверенными")
+    end
+    survey.navigate(s,now,pos,root)
+end
+function survey.update(now)
+    local ok,err=pcall(survey.tick,now)
+    if not ok then
+        app.survey=false survey.reset() survey.status="Ошибка поиска  ·  F9"
+        warn("[LUCID Search] "..tostring(err))
+    end
+end
+survey.label=round(txt(layer,0,0,266,27,"",13,green,true),7)
+survey.label.AnchorPoint=Vector2.new(.5,.5)
+survey.label.BackgroundTransparency=.12
+survey.label.BackgroundColor3=base
+survey.label.ZIndex=4
+survey.label.Visible=false
+function survey.draw(cam,root)
+    local s=survey.data
+    local point=s and s.index[survey.selected]
+    if not app.guide or not point or not point.d or not cam or not root or not screen.Enabled or panel.Visible or not active.ready then
+        if survey.label.Visible then survey.hide() end
+        return
+    end
+    local label=survey.label
+    local p=ext.project(cam,center(point))
+    local w,h=ext.size.X,ext.size.Y
+    local scale=min(1,w/290)
+    if scale<=0 or h<50 then survey.hide() return end
+    local mx,my=136*scale,20
+    local dx,dy=p.X-w/2,p.Y-h/2
+    if p.Z<.01 then
+        dx=-dx dy=-dy
+        if math.abs(dx)+math.abs(dy)<.01 then dy=1 end
+    end
+    local t=min((w/2-mx)/max(.001,math.abs(dx)),(h/2-my)/max(.001,math.abs(dy)))
+    if p.Z>=.01 then t=min(1,t) end
+    label.Size=UDim2.fromOffset(266*scale,27)
+    label.TextSize=max(9,floor(13*scale))
+    label.Position=UDim2.fromOffset(w/2+dx*t,h/2+dy*t)
+    label.Text=(point.old and "Архив " or s.hell and "Спавнер " or "База ")..survey.coords(point).." · "..point.d.." бл."
+    label.Visible=true
+    local n=0
+    local path=survey.path
+    if path then
+        local prev
+        for i=#path,max(1,#path-64),-1 do
+            local q=ext.project(cam,center(path[i]))
+            if prev and prev.Z>.1 and q.Z>.1 and max(prev.X,q.X)>=0 and min(prev.X,q.X)<=w
+                and max(prev.Y,q.Y)>=0 and min(prev.Y,q.Y)<=h then
+                local x,y=q.X-prev.X,q.Y-prev.Y
+                local len=math.sqrt(x*x+y*y)
+                if len>=.4 and len<2*(w+h) then
+                    n+=1
+                    local line=survey.segments[n]
+                    if not line then
+                        line=area(layer,0,0,1,3,green) line.AnchorPoint=Vector2.new(.5,.5)
+                        survey.segments[n]=line
+                    end
+                    line.Position=UDim2.fromOffset((prev.X+q.X)/2,(prev.Y+q.Y)/2)
+                    line.Size=UDim2.fromOffset(len+1,3)
+                    line.Rotation=math.deg(math.atan2(y,x)) line.Visible=true
+                end
+            end
+            prev=q
+        end
+    end
+    for i=n+1,#survey.segments do survey.segments[i].Visible=false end
+end
+
 local early,late=name.."_Aim",name.."_Display"
 local teleport=game:GetService("TeleportService")
 local prefKey="Lucid17_"..cfg.place.."_"..cfg.version
 local bools={"players","gear","silent","follow","labels","blocks","baseChunk","distances","unit","anyBlock","targetHud","items","arcs","otherLots","radar","byHit","noRender","preview","fire","hurt","pop","rain","lightning","potion"}
 local styleKeys={"skin","swing","sword","apple","totem","spin","spinRate","through","boom"}
 local function preferences()
-    local t={aspect=app.aspect,hudScale=app.hudScale,camSpeed=app.camSpeed,discount=app.discount,itemRadius=app.itemRadius,range=app.range,blockRange=app.blockRange,chase=app.chase,speed=app.speed,oresRadius=radius,
+    local t={runSpeed=app.runSpeed,orbit=app.orbit,reverse=app.reverse,aspect=app.aspect,hudScale=app.hudScale,camSpeed=app.camSpeed,discount=app.discount,itemRadius=app.itemRadius,range=app.range,blockRange=app.blockRange,chase=app.chase,speed=app.speed,oresRadius=radius,
         oreLimit=limit,alpha=alpha,fast=perf.on,bright=perf.bright==true,enabled=enabled,group=group}
     for _,k in ipairs(bools) do t[k]=app[k] end
     for _,key in ipairs(styleKeys) do t["style_"..key]=opt[key] end
@@ -9112,6 +9649,9 @@ local function restoreSettings()
     for _,k in ipairs(bools) do app[k]=value(k,app[k]) end
     for _,k in ipairs({"range","blockRange"}) do app[k]=value(k,app[k],cfg.lo,cfg.hi) end
     app.chase=value("chase",app.chase,4,32) app.speed=value("speed",app.speed,1,40)
+    app.runSpeed=value("runSpeed",app.runSpeed,1,20)
+    app.orbit=value("orbit",app.orbit,2,6)
+    app.reverse=value("reverse",false)
     group=value("group",group,1,#nav)
     for _,key in ipairs(styleKeys) do
         local lo,hi=1,#Build.visual.styles
@@ -9194,11 +9734,11 @@ ui.stopFocus=function()
     Run:UnbindFromRenderStep(early) Run:UnbindFromRenderStep(late) Run:UnbindFromRenderStep(name.."_Press")
     for _,link in ipairs(links) do link:Disconnect() end
     table.clear(links)
-    dropAim() resetBlocks() flight.stop() market.disconnect()
+    flight.restoreRun() survey.reset() dropAim() resetBlocks() flight.stop() market.disconnect()
     if anchor then anchor:Destroy() end
     display:Destroy()
 end
-connect(Input.WindowFocusReleased,function() focused=false ext.hit=nil ext.stopCamera() dropAim() flight.stop("Окно неактивно") end)
+connect(Input.WindowFocusReleased,function() focused=false ext.hit=nil flight.restoreRun() ext.stopCamera() dropAim() flight.stop("Окно неактивно") end)
 connect(Input.WindowFocused,function() focused=true end)
 connect(GS.MenuOpened,function() ext.stopCamera() dropAim() end)
 connect(me.OnTeleport,function() if live then save() end end)
@@ -9231,7 +9771,7 @@ connect(Run.Heartbeat,function()
     if now>=nextSave then nextSave=now+1.6 save() end
     if now>=nextAttach then
         nextAttach=now+1
-        if not enabled and (app.aim or app.players or app.blocks or app.baseChunk or app.radar or app.items or app.arcs or app.trap or app.web or app.preview or app.noRender or app.totem or app.targetHud or flight.on or app.auction or panel.Visible
+        if not enabled and (app.run or app.strafe or app.survey or app.aim or app.players or app.blocks or app.baseChunk or app.radar or app.items or app.arcs or app.trap or app.web or app.preview or app.noRender or app.totem or app.targetHud or flight.on or app.auction or panel.Visible
             or opt.skin>1 or opt.swing>1 or opt.sword>1 or opt.totem or opt.apple or opt.spin or opt.through) then tryResolve(now) end
         attach()
     end
@@ -9249,6 +9789,7 @@ connect(Run.Heartbeat,function()
     if now<retry then return end
     local ok,err=pcall(function()
         bindWorld()
+        if app.survey then survey.update(now) end
         local root=me.Character and me.Character:FindFirstChild("HumanoidRootPart")
         if not root or not screen.Enabled or not validPos(root.Position) then
             hideBlocks() hidePlayers() dropAim() return
@@ -9267,8 +9808,15 @@ connect(Run.Heartbeat,function()
 end)
 
 
+connect(Run.PostSimulation,flight.restoreRun)
 connect(Run.PreSimulation,function(dt)
-    if not flight.on then return end
+    if not flight.on then
+        if app.run then
+            local ok,err=pcall(flight.run,dt)
+            if not ok then flight.restoreRun() app.run=false warn("[LUCID Speed] "..tostring(err)) end
+        end
+        return
+    end
     local ok,err=pcall(flight.step,dt)
     if not ok then flight.stop("Ошибка полёта • F9") warn("[LUCID Fly] "..tostring(err)) end
 end)
@@ -9291,7 +9839,13 @@ Run:BindToRenderStep(early,Enum.RenderPriority.Camera.Value-2,function(dt)
         if not ok then app.trap=false app.web=false ext.finish("Ошибка установки • F9") warn("[LUCID Trap] "..tostring(err)) end
         if ext.job or ext.restore then return end
     end
-    if not app.aim then return end
+    if not app.aim then
+        if app.strafe then
+            local ok,err=pcall(aura.strafeStep,dt)
+            if not ok then app.strafe=false dropAim() warn("[LUCID Strafe] "..tostring(err)) end
+        end
+        return
+    end
     local ok,err=pcall(approach,dt)
     if not ok then dropAim() app.aim=false refresh() warn("[LUCID Focus] "..tostring(err)) end
 end)
@@ -9310,11 +9864,12 @@ Run:BindToRenderStep(late,Enum.RenderPriority.Last.Value+2,function(dt)
     local root=me.Character and me.Character:FindFirstChild("HumanoidRootPart")
     local now=os.clock()
     ext.layout()
+    if app.survey then survey.draw(cam,root) end
     if now>=(ext.retry or 0) then
         local ok,err=pcall(ext.render,cam,root,now)
         if not ok then ext.retry=now+2 warn("[LUCID HUD] "..tostring(err)) end
     end
-    if not app.aim and not app.trap and not app.web and not app.targetHud and not app.players and not app.blocks and not app.baseChunk and not next(widgets) and #visible==0 and #labels==0 then return end
+    if not app.aim and not app.strafe and not app.trap and not app.web and not app.targetHud and not app.players and not app.blocks and not app.baseChunk and not next(widgets) and #visible==0 and #labels==0 then return end
     if not cam or not root or not screen.Enabled or not validPos(root.Position) then
         hidePlayers() hideBlocks() return
     end
